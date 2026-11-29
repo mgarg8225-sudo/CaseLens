@@ -1,0 +1,49 @@
+name: CaseLens Linux Integration Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/backend
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'requirements*.txt'
+      - '.github/workflows/integration-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -m pip install httpx pytest-timeout
+
+      - name: Run Integration Tests
+        env:
+          APP_ENV: test
+          ALLOW_IN_MEMORY_FALLBACK: '1'
+        run: |
+          unset DATABASE_URL
+          python -m pytest \
+            tests/test_api_upload_persistence.py \
+            tests/test_viewer_dataset_access.py \
+            -v \
+            --timeout=30
