@@ -1009,7 +1009,8 @@ if _is_running_in_streamlit() and st.session_state.get("authenticated"):
         # Active Dataset indicator & controls in sidebar
         active_id = st.session_state.get("active_dataset_id")
         active_lbl = st.session_state.get("active_dataset_label", "No dataset analyzed yet")
-        if active_id == "uploaded":
+        is_upload_id = bool(active_id and (active_id == "uploaded" or (isinstance(active_id, str) and active_id.startswith("upload_"))))
+        if is_upload_id:
             ds_bg, ds_border, ds_title = "#ECFDF5", "#059669", "📁 Active: Uploaded CSVs"
         elif active_id == "sample":
             ds_bg, ds_border, ds_title = "#EFF6FF", "#2563EB", "📊 Active: Benchmark Sample"
@@ -2228,11 +2229,14 @@ if PAGE == "🔬 Analyze Your Data" or (PAGE and "Analyze Your Data" in PAGE):
 
                 if up_res.get("error"):
                     st.error(f"⚠️ **Upload Analysis Failed**: {up_res['error']}")
+                elif not up_res.get("dataset_id") or not str(up_res.get("dataset_id")).strip():
+                    st.error("⚠️ **Upload Registration Failed**: Server response did not contain a valid dataset identifier.")
                 else:
+                    d_id = str(up_res["dataset_id"]).strip()
                     st.session_state["upload_analysis_res"] = up_res
                     st.session_state["active_analysis_result"] = up_res
                     total_c = up_res.get("summary_kpis", {}).get("total_cases") or up_res.get("funnel", {}).get("total_cases", 0)
-                    st.session_state["active_dataset_id"] = "uploaded"
+                    st.session_state["active_dataset_id"] = d_id
                     st.session_state["active_dataset_label"] = f"Uploaded CSVs ({total_c:,} cases)"
                     st.session_state["active_dataset_bundle"] = build_dashboard_bundle_from_analysis(up_res)
                     st.success("Analysis executed successfully. Active dashboard dataset updated.")
@@ -2244,10 +2248,17 @@ if PAGE == "🔬 Analyze Your Data" or (PAGE and "Analyze Your Data" in PAGE):
                 col_pub, _ = st.columns([1, 2])
                 with col_pub:
                     if st.button("📢 Approve & Publish for Viewers", key="btn_publish_uploaded_main", type="primary"):
-                        pub_res = publish_dataset("uploaded", token=st.session_state.get("token"))
-                        if pub_res.get("status") == "success":
-                            st.success("Dataset successfully approved and published for Viewers.")
-                            st.rerun()
+                        target_upload_id = st.session_state.get("active_dataset_id")
+                        if not target_upload_id or not str(target_upload_id).strip():
+                            st.warning("⚠️ No valid active upload dataset identifier found to publish.")
+                        else:
+                            with st.spinner("Approving and publishing dataset..."):
+                                pub_res = publish_dataset(str(target_upload_id).strip(), token=st.session_state.get("token"))
+                                if pub_res.get("status") == "success":
+                                    st.success("Dataset successfully approved and published for Viewers.")
+                                    st.rerun()
+                                else:
+                                    st.error(pub_res.get("message", "Failed to publish dataset."))
             render_csv_analysis_results(res_upload, title_prefix="Uploaded Files")
 
     # -------------------------------------------------------------------------

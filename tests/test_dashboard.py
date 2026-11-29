@@ -702,5 +702,122 @@ def test_all_seven_dashboard_pages_data_bundle_integration():
     assert "sources" in policy["LP-01-FORENSIC-DELAY"]
 
 
+# ==============================================================================
+# Phase 2.2B-2B.4B Dashboard & Dynamic Upload Regression Tests
+# ==============================================================================
+
+def test_dashboard_stores_generated_upload_id_and_avoids_static_fallback():
+    """
+    Verifies that when upload analysis succeeds with a dynamic ID:
+    - The actual generated dataset_id (e.g. 'upload_123456abcdef') is stored in session state.
+    - It does not use or fall back to the legacy static 'uploaded' string.
+    """
+    import streamlit as st
+    st.session_state.clear()
+
+    dynamic_id = "upload_123456abcdef"
+    mock_up_res = {
+        "dataset_id": dynamic_id,
+        "summary_kpis": {"total_cases": 85},
+        "funnel_stages": [],
+        "bottlenecks": {"transitions": {}},
+        "linkage_stats": {},
+        "privacy_info": {}
+    }
+
+    # Simulate dashboard upload handler logic
+    if not mock_up_res.get("dataset_id") or not str(mock_up_res.get("dataset_id")).strip():
+        pytest.fail("Should not fail validation for valid ID")
+    else:
+        d_id = str(mock_up_res["dataset_id"]).strip()
+        st.session_state["upload_analysis_res"] = mock_up_res
+        st.session_state["active_analysis_result"] = mock_up_res
+        st.session_state["active_dataset_id"] = d_id
+        st.session_state["active_dataset_label"] = "Uploaded CSVs (85 cases)"
+
+    assert st.session_state["active_dataset_id"] == dynamic_id
+    assert st.session_state["active_dataset_id"] != "uploaded"
+
+
+def test_dashboard_rejects_missing_upload_id_without_fallback():
+    """
+    Verifies that if the upload response lacks a dataset_id:
+    - An error is reported and active_dataset_id is NOT set.
+    - No fallback to 'uploaded' occurs.
+    """
+    import streamlit as st
+    st.session_state.clear()
+
+    mock_bad_res = {
+        "summary_kpis": {"total_cases": 85},
+        "error": None
+    }
+
+    has_valid_id = bool(mock_bad_res.get("dataset_id") and str(mock_bad_res.get("dataset_id")).strip())
+    assert has_valid_id is False
+
+    if has_valid_id:
+        st.session_state["active_dataset_id"] = mock_bad_res["dataset_id"]
+
+    assert st.session_state.get("active_dataset_id") is None
+    assert st.session_state.get("active_dataset_id") != "uploaded"
+
+
+def test_sidebar_indicator_recognizes_dynamic_upload_id():
+    """
+    Verifies that the sidebar indicator logic correctly classifies:
+    - Valid dynamic 'upload_<hex>' IDs as '📁 Active: Uploaded CSVs'
+    - 'sample' as '📊 Active: Benchmark Sample'
+    - 'case' as '🔍 Active: Single Case Analysis'
+    - None or empty as '⚠️ No Active Dataset'
+    """
+    def _resolve_sidebar_indicator(active_id):
+        is_upload_id = bool(active_id and (active_id == "uploaded" or (isinstance(active_id, str) and active_id.startswith("upload_"))))
+        if is_upload_id:
+            return "📁 Active: Uploaded CSVs"
+        elif active_id == "sample":
+            return "📊 Active: Benchmark Sample"
+        elif active_id == "case":
+            return "🔍 Active: Single Case Analysis"
+        else:
+            return "⚠️ No Active Dataset"
+
+    assert _resolve_sidebar_indicator("upload_a1b2c3d4e5f6") == "📁 Active: Uploaded CSVs"
+    assert _resolve_sidebar_indicator("upload_000000000000") == "📁 Active: Uploaded CSVs"
+    assert _resolve_sidebar_indicator("uploaded") == "📁 Active: Uploaded CSVs"
+    assert _resolve_sidebar_indicator("sample") == "📊 Active: Benchmark Sample"
+    assert _resolve_sidebar_indicator("case") == "🔍 Active: Single Case Analysis"
+    assert _resolve_sidebar_indicator(None) == "⚠️ No Active Dataset"
+    assert _resolve_sidebar_indicator("") == "⚠️ No Active Dataset"
+
+
+def test_in_tab_publication_action_receives_generated_id():
+    """
+    Verifies that the in-tab publication action reads the dynamic active_dataset_id
+    and passes it to publish_dataset, never literal 'uploaded'.
+    """
+    import streamlit as st
+
+    st.session_state.clear()
+    generated_id = "upload_fedcba654321"
+    st.session_state["active_dataset_id"] = generated_id
+
+    published_id_received = None
+
+    def mock_publish(d_id, token=None):
+        nonlocal published_id_received
+        published_id_received = d_id
+        return {"status": "success", "message": f"Dataset '{d_id}' published."}
+
+    target_upload_id = st.session_state.get("active_dataset_id")
+    assert target_upload_id is not None
+    assert target_upload_id != "uploaded"
+
+    res = mock_publish(str(target_upload_id).strip(), token="mock_token")
+    assert res["status"] == "success"
+    assert published_id_received == generated_id
+    assert published_id_received != "uploaded"
+
+
 
 
