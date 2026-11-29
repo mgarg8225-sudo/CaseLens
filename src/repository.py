@@ -785,6 +785,12 @@ class DatasetRepository:
     @staticmethod
     def delete_dataset(dataset_id: str) -> bool:
         """Deletes a dataset and cascades to its cases and analysis."""
+        if not dataset_id or not str(dataset_id).strip():
+            raise ValueError("dataset_id must be a non-empty string.")
+        if dataset_id.strip() == "sample":
+            raise ValueError("Cannot delete canonical benchmark dataset 'sample'.")
+
+        dataset_id = dataset_id.strip()
         DuckDBBridge.invalidate_cache(dataset_id)
         if not is_postgres_enabled():
             verify_repository_fallback_allowed()
@@ -809,31 +815,96 @@ class DatasetRepository:
             return cur.rowcount > 0
 
     @staticmethod
-    def purge_expired_drafts() -> int:
-        """Purges draft datasets whose retention period has expired."""
-        now_ts = datetime.now(timezone.utc)
+    def _is_draft_record_expired(expires_at: Any, ref_dt: datetime) -> bool:
+        """
+        Determines whether a draft dataset's expires_at value is expired relative to ref_dt.
+        Fails closed: if expires_at is None, empty, missing, or malformed, returns True.
+        Drafts with expires_at <= ref_dt return True; future expiry returns False.
+        """
+        if not expires_at:
+            return True
+        try:
+            if isinstance(expires_at, datetime):
+                exp_dt = expires_at
+            elif isinstance(expires_at, str):
+                clean_str = expires_at.replace("Z", "+00:00") if expires_at.endswith("Z") else expires_at
+                exp_dt = datetime.fromisoformat(clean_str)
+            else:
+                return True
+
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            elif exp_dt.tzinfo != timezone.utc:
+                exp_dt = exp_dt.astimezone(timezone.utc)
+
+            target_ref = ref_dt
+            if target_ref.tzinfo is None:
+                target_ref = target_ref.replace(tzinfo=timezone.utc)
+
+            return exp_dt <= target_ref
+        except Exception:
+            return True
+
+    @staticmethod
+    def purge_expired_drafts(ref_dt: Optional[datetime] = None) -> int:
+        """
+        Purges draft datasets whose retention period has expired or whose expires_at is NULL.
+        Preserves unexpired drafts, published datasets, and the canonical sample benchmark.
+        """
+        now_ts = ref_dt or datetime.now(timezone.utc)
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.replace(tzinfo=timezone.utc)
+
         if not is_postgres_enabled():
             verify_repository_fallback_allowed()
             with _local_store_lock:
                 expired = [
                     did for did, ds in _local_datasets.items()
-                    if ds.get("status") == "draft" and ds.get("expires_at") and ds["expires_at"] < now_ts.isoformat()
+                    if did != "sample"
+                    and ds.get("status") == "draft"
+                    and DatasetRepository._is_draft_record_expired(ds.get("expires_at"), now_ts)
                 ]
                 for did in expired:
+                    DuckDBBridge.invalidate_cache(did)
                     _local_datasets.pop(did, None)
                     _local_cases.pop(did, None)
                     _local_analyses.pop(did, None)
+                    for uid, act in list(_local_user_active_datasets.items()):
+                        if getattr(act, "active_dataset_id", None) == did:
+                            _local_user_active_datasets[uid] = UserActiveDatasetRecord(
+                                user_id=uid,
+                                active_dataset_id=None,
+                                is_sample=False,
+                                explicitly_cleared=False,
+                                updated_at=now_ts
+                            )
                 return len(expired)
 
+        deleted_ids: List[str] = []
+        deleted_count = 0
         with get_db_cursor(commit=True) as cur:
             cur.execute(
                 """
                 DELETE FROM public.datasets
-                WHERE status = 'draft' AND expires_at < %s;
+                WHERE status = 'draft'
+                  AND id != 'sample'
+                  AND (expires_at <= %s OR expires_at IS NULL)
+                RETURNING id;
                 """,
                 (now_ts,)
             )
-            return cur.rowcount
+            rows = cur.fetchall()
+            if rows:
+                for r in rows:
+                    did = r[0] if isinstance(r, (tuple, list)) else (r.get("id") if isinstance(r, dict) else getattr(r, "id", None))
+                    if did:
+                        deleted_ids.append(str(did))
+            deleted_count = cur.rowcount if (cur.rowcount is not None and cur.rowcount >= 0) else len(deleted_ids)
+
+        for did in deleted_ids:
+            DuckDBBridge.invalidate_cache(did)
+
+        return deleted_count
 
 
 # ==============================================================================

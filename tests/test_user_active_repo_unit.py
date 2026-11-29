@@ -616,3 +616,341 @@ class TestCompositeTransactionCompatibility:
         # Confirm nothing was written to in-memory fallback store
         with _local_store_lock:
             assert "user_fail" not in _local_user_active_datasets
+
+
+class TestExpiredDraftPurgeAndSafety:
+    """Unit tests for DatasetRepository expired draft purge, active state cascades, and sample protection."""
+
+    def test_purge_deletes_expired_draft(self):
+        """1. Expired draft is deleted."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_exp", name="Expired", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_exp") is None
+
+    def test_purge_preserves_unexpired_draft(self):
+        """2. Unexpired draft is preserved."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_active", name="Active", created_by="analyst_1", status="draft", expires_at=now + timedelta(days=5))
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 0
+        assert DatasetRepository.get_dataset("ds_active") is not None
+
+    def test_purge_preserves_published_dataset(self):
+        """3. Published dataset is preserved regardless of timestamp."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_pub", name="Published", created_by="analyst_1", status="published", expires_at=None)
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 0
+        assert DatasetRepository.get_dataset("ds_pub") is not None
+
+    def test_purge_preserves_sample_benchmark(self):
+        """4. Sample benchmark is preserved."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("sample", name="Benchmark Sample Dataset", created_by="system", status="published", expires_at=None)
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 0
+        assert DatasetRepository.get_dataset("sample") is not None
+
+    def test_purge_deletes_null_expiry_draft(self):
+        """5. NULL expiry draft is treated as fail-closed expired and deleted."""
+        now = datetime.now(timezone.utc)
+        with _local_store_lock:
+            _local_datasets["ds_null"] = {
+                "id": "ds_null",
+                "name": "Null Expiry Draft",
+                "status": "draft",
+                "created_by": "analyst_1",
+                "created_at": now.isoformat(),
+                "expires_at": None
+            }
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_null") is None
+
+    def test_purge_handles_missing_expiry_field(self):
+        """6. Missing expiry draft is handled consistently and deleted."""
+        now = datetime.now(timezone.utc)
+        with _local_store_lock:
+            _local_datasets["ds_missing"] = {
+                "id": "ds_missing",
+                "name": "Missing Expiry Draft",
+                "status": "draft",
+                "created_by": "analyst_1",
+                "created_at": now.isoformat()
+            }
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_missing") is None
+
+    def test_purge_handles_malformed_timestamp_fail_closed(self):
+        """7. Malformed timestamp is handled fail-closed in fallback mode."""
+        now = datetime.now(timezone.utc)
+        with _local_store_lock:
+            _local_datasets["ds_malformed"] = {
+                "id": "ds_malformed",
+                "name": "Malformed Draft",
+                "status": "draft",
+                "created_by": "analyst_1",
+                "created_at": now.isoformat(),
+                "expires_at": "invalid-timestamp-value"
+            }
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_malformed") is None
+
+    def test_purge_handles_timezone_aware_timestamp(self):
+        """8. Timezone-aware timestamp is normalized and handled correctly."""
+        now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+        exp_aware = datetime(2026, 11, 29, 16, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        DatasetRepository.save_dataset("ds_tz", name="TZ Aware", created_by="analyst_1", status="draft", expires_at=exp_aware)
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_tz") is None
+
+    def test_purge_handles_timezone_naive_timestamp(self):
+        """9. Timezone-naive timestamp is normalized to UTC consistently."""
+        now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+        with _local_store_lock:
+            _local_datasets["ds_naive"] = {
+                "id": "ds_naive",
+                "name": "Naive Draft",
+                "status": "draft",
+                "created_by": "analyst_1",
+                "created_at": now.isoformat(),
+                "expires_at": "2026-11-29T10:00:00"
+            }
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_naive") is None
+
+    def test_purge_treats_exact_boundary_as_expired(self):
+        """10. Exact expiry boundary (expires_at == ref_dt) is treated as expired."""
+        fixed_dt = datetime(2026, 11, 29, 14, 0, 0, tzinfo=timezone.utc)
+        DatasetRepository.save_dataset("ds_exact", name="Exact Boundary", created_by="analyst_1", status="draft", expires_at=fixed_dt)
+        count = DatasetRepository.purge_expired_drafts(ref_dt=fixed_dt)
+        assert count == 1
+        assert DatasetRepository.get_dataset("ds_exact") is None
+
+    def test_purge_repeated_cleanup_is_idempotent(self):
+        """11. Repeated cleanup is idempotent."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_idem", name="Idempotent", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=2))
+        assert DatasetRepository.purge_expired_drafts(ref_dt=now) == 1
+        assert DatasetRepository.purge_expired_drafts(ref_dt=now) == 0
+
+    def test_purge_deletion_count_is_accurate(self):
+        """12. Returned deletion count accurately reflects deleted rows."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_exp1", name="Exp 1", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=2))
+        DatasetRepository.save_dataset("ds_exp2", name="Exp 2", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        DatasetRepository.save_dataset("ds_act", name="Active", created_by="analyst_1", status="draft", expires_at=now + timedelta(days=3))
+        DatasetRepository.save_dataset("ds_pub", name="Pub", created_by="analyst_1", status="published", expires_at=None)
+        count = DatasetRepository.purge_expired_drafts(ref_dt=now)
+        assert count == 2
+        assert DatasetRepository.get_dataset("ds_exp1") is None
+        assert DatasetRepository.get_dataset("ds_exp2") is None
+        assert DatasetRepository.get_dataset("ds_act") is not None
+        assert DatasetRepository.get_dataset("ds_pub") is not None
+
+    def test_purge_active_draft_resets_user_active_reference(self):
+        """13. Purging an active draft resets its local active reference."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_purge_act", name="Active Expired", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        UserActiveDatasetRepository.set_active("user_purge_1", "ds_purge_act")
+
+        assert UserActiveDatasetRepository.get_active("user_purge_1").active_dataset_id == "ds_purge_act"
+
+        DatasetRepository.purge_expired_drafts(ref_dt=now)
+
+        act = UserActiveDatasetRepository.get_active("user_purge_1")
+        assert act.active_dataset_id is None
+        assert act.is_sample is False
+        assert act.explicitly_cleared is False
+
+    def test_purge_preserves_other_users_active_datasets(self):
+        """14. Other users' unrelated active datasets remain unchanged."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_purge_a", name="Purge A", created_by="analyst_a", status="draft", expires_at=now - timedelta(days=1))
+        DatasetRepository.save_dataset("ds_keep_b", name="Keep B", created_by="analyst_b", status="draft", expires_at=now + timedelta(days=5))
+
+        UserActiveDatasetRepository.set_active("user_a", "ds_purge_a")
+        UserActiveDatasetRepository.set_active("user_b", "ds_keep_b")
+        UserActiveDatasetRepository.set_sample("user_c")
+
+        DatasetRepository.purge_expired_drafts(ref_dt=now)
+
+        act_a = UserActiveDatasetRepository.get_active("user_a")
+        act_b = UserActiveDatasetRepository.get_active("user_b")
+        act_c = UserActiveDatasetRepository.get_active("user_c")
+
+        assert act_a.active_dataset_id is None
+        assert act_b.active_dataset_id == "ds_keep_b"
+        assert act_c.is_sample is True
+
+    def test_purge_preserves_explicitly_cleared_state(self):
+        """15. Explicitly cleared state is not accidentally changed."""
+        now = datetime.now(timezone.utc)
+        UserActiveDatasetRepository.clear_active("user_cleared")
+        assert UserActiveDatasetRepository.get_active("user_cleared").explicitly_cleared is True
+
+        DatasetRepository.save_dataset("ds_random", name="Random", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        DatasetRepository.purge_expired_drafts(ref_dt=now)
+
+        act = UserActiveDatasetRepository.get_active("user_cleared")
+        assert act.explicitly_cleared is True
+        assert act.active_dataset_id is None
+        assert act.is_sample is False
+
+    def test_purge_invalidates_cache_for_deleted_datasets_only(self):
+        """16 & 17. Cache invalidation occurs for actually deleted datasets and not preserved ones."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_del", name="To Delete", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        DatasetRepository.save_dataset("ds_keep", name="To Keep", created_by="analyst_1", status="draft", expires_at=now + timedelta(days=2))
+
+        with patch("src.repository.DuckDBBridge.invalidate_cache") as mock_inval:
+            DatasetRepository.purge_expired_drafts(ref_dt=now)
+            mock_inval.assert_any_call("ds_del")
+            called_args = [call_args[0][0] for call_args in mock_inval.call_args_list]
+            assert "ds_keep" not in called_args
+            assert "sample" not in called_args
+
+    def test_delete_dataset_rejects_sample_in_fallback_mode(self):
+        """18. Direct deletion of 'sample' is rejected in fallback mode."""
+        with pytest.raises(ValueError, match="Cannot delete canonical benchmark dataset 'sample'"):
+            DatasetRepository.delete_dataset("sample")
+
+    def test_delete_dataset_rejects_sample_in_mocked_postgres_mode(self):
+        """19. Direct deletion of 'sample' is rejected in PostgreSQL code path without live DB."""
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with pytest.raises(ValueError, match="Cannot delete canonical benchmark dataset 'sample'"):
+                DatasetRepository.delete_dataset("sample")
+
+    def test_postgres_purge_executes_expected_sql_and_invalidates_cache(self):
+        """PostgreSQL purge executes parameterized SQL with RETURNING id and invalidates cache."""
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = [{"id": "ds_pg_1"}, {"id": "ds_pg_2"}]
+        mock_cur.rowcount = 2
+
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with patch("src.repository.get_db_cursor") as mock_get_cur:
+                mock_get_cur.return_value.__enter__.return_value = mock_cur
+                with patch("src.repository.DuckDBBridge.invalidate_cache") as mock_inval:
+                    count = DatasetRepository.purge_expired_drafts()
+                    assert count == 2
+                    mock_inval.assert_any_call("ds_pg_1")
+                    mock_inval.assert_any_call("ds_pg_2")
+                    assert mock_cur.execute.called
+                    sql_executed = mock_cur.execute.call_args[0][0]
+                    assert "WHERE status = 'draft'" in sql_executed
+                    assert "id != 'sample'" in sql_executed
+                    assert "(expires_at <= %s OR expires_at IS NULL)" in sql_executed
+
+    def test_delete_dataset_resets_explicitly_cleared_to_false(self):
+        """delete_dataset() resets explicitly_cleared to False when active dataset is deleted."""
+        DatasetRepository.save_dataset("ds_del_reset", name="Del Reset", created_by="analyst_1", status="draft")
+        UserActiveDatasetRepository.set_active("user_del_reset", "ds_del_reset")
+        assert UserActiveDatasetRepository.get_active("user_del_reset").active_dataset_id == "ds_del_reset"
+
+        DatasetRepository.delete_dataset("ds_del_reset")
+        act = UserActiveDatasetRepository.get_active("user_del_reset")
+        assert act.active_dataset_id is None
+        assert act.is_sample is False
+        assert act.explicitly_cleared is False
+
+    def test_purge_resets_explicitly_cleared_to_false(self):
+        """purge_expired_drafts() resets explicitly_cleared to False when an active draft is purged."""
+        now = datetime.now(timezone.utc)
+        DatasetRepository.save_dataset("ds_purge_clr", name="Purge Clr", created_by="analyst_1", status="draft", expires_at=now - timedelta(days=1))
+        UserActiveDatasetRepository.set_active("user_purge_clr", "ds_purge_clr")
+        assert UserActiveDatasetRepository.get_active("user_purge_clr").active_dataset_id == "ds_purge_clr"
+
+        DatasetRepository.purge_expired_drafts(ref_dt=now)
+        act = UserActiveDatasetRepository.get_active("user_purge_clr")
+        assert act.active_dataset_id is None
+        assert act.is_sample is False
+        assert act.explicitly_cleared is False
+
+    def test_postgres_purge_cache_invalidation_after_successful_commit(self):
+        """PostgreSQL purge invalidates cache only after transaction context manager exits."""
+        event_order = []
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = [{"id": "ds_order_1"}, {"id": "ds_order_2"}]
+        mock_cur.rowcount = 2
+
+        class MockCtx:
+            def __enter__(self):
+                event_order.append("enter_tx")
+                return mock_cur
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                event_order.append("exit_tx")
+                return False
+
+        def record_inval(did):
+            event_order.append(f"inval_{did}")
+
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with patch("src.repository.get_db_cursor", return_value=MockCtx()):
+                with patch("src.repository.DuckDBBridge.invalidate_cache", side_effect=record_inval):
+                    count = DatasetRepository.purge_expired_drafts()
+                    assert count == 2
+                    assert event_order == ["enter_tx", "exit_tx", "inval_ds_order_1", "inval_ds_order_2"]
+
+    def test_postgres_purge_fetchall_error_propagates_and_skips_cache(self):
+        """If cur.fetchall() raises, exception propagates, rollback is exercised, and cache invalidation is skipped."""
+        mock_cur = MagicMock()
+        mock_cur.fetchall.side_effect = RuntimeError("Database read error during fetchall")
+
+        exit_called_with_exc = False
+        class MockCtx:
+            def __enter__(self):
+                return mock_cur
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                nonlocal exit_called_with_exc
+                if exc_type is not None:
+                    exit_called_with_exc = True
+                return False  # propagate exception
+
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with patch("src.repository.get_db_cursor", return_value=MockCtx()):
+                with patch("src.repository.DuckDBBridge.invalidate_cache") as mock_inval:
+                    with pytest.raises(RuntimeError, match="Database read error during fetchall"):
+                        DatasetRepository.purge_expired_drafts()
+
+                    assert exit_called_with_exc is True
+                    mock_inval.assert_not_called()
+
+    def test_postgres_purge_commit_failure_skips_cache_invalidation(self):
+        """If transaction commit fails during __exit__, exception propagates and cache invalidation is skipped."""
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = [{"id": "ds_commit_fail"}]
+        mock_cur.rowcount = 1
+
+        class MockCtxCommitFail:
+            def __enter__(self):
+                return mock_cur
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                raise RuntimeError("Transaction commit failed")
+
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with patch("src.repository.get_db_cursor", return_value=MockCtxCommitFail()):
+                with patch("src.repository.DuckDBBridge.invalidate_cache") as mock_inval:
+                    with pytest.raises(RuntimeError, match="Transaction commit failed"):
+                        DatasetRepository.purge_expired_drafts()
+
+                    mock_inval.assert_not_called()
+
+    def test_postgres_purge_empty_results_returns_zero_and_skips_cache(self):
+        """Empty PostgreSQL results return zero and do not trigger cache invalidation."""
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = []
+        mock_cur.rowcount = 0
+
+        with patch("src.repository.is_postgres_enabled", return_value=True):
+            with patch("src.repository.get_db_cursor") as mock_get_cur:
+                mock_get_cur.return_value.__enter__.return_value = mock_cur
+                with patch("src.repository.DuckDBBridge.invalidate_cache") as mock_inval:
+                    count = DatasetRepository.purge_expired_drafts()
+                    assert count == 0
+                    mock_inval.assert_not_called()
