@@ -45,5 +45,10 @@ jobs:
           python -m pytest \
             tests/test_api_upload_persistence.py \
             tests/test_viewer_dataset_access.py \
+            tests/test_api_active_datasets.py \
+            tests/test_api_datasets_ownership.py \
+            tests/test_api_sample_lifecycle.py \
+            tests/test_api_dataset_lifecycle.py \
+            tests/test_user_active_repo_unit.py \
             -v \
             --timeout=30
