@@ -40,17 +40,40 @@ VIEWER_HEADERS = {"X-API-Key": "viewer-key-leaky-2026"}
 # ==============================================================================
 
 def test_empty_state_when_no_dataset_analyzed(api_client):
-    """Verifies that GET /api/v1/datasets/active returns clear 'empty' status without error."""
-    # Ensure active dataset is cleared
-    api_client.delete("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    """
+    Verifies that GET /api/v1/datasets/active returns clear 'empty' status without error:
+    - When an Analyst clears their active dataset, the Analyst's active view is empty.
+    - When no approved published dataset is available, Viewers independently receive an 'empty' status.
+    """
+    # 1. Analyst clears their active selection
+    clear_resp = api_client.delete("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    assert clear_resp.status_code == 200
+    an_active = api_client.get("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    assert an_active.status_code == 200
+    assert an_active.json()["status"] == "empty"
+    assert an_active.json()["dataset_id"] is None
+    assert "No dataset analyzed yet" in an_active.json()["message"]
 
-    resp = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "empty"
-    assert "No dataset analyzed yet" in data["message"]
-    assert data["dataset_id"] is None
-    assert data["analysis_result"] is None
+    # 2. Viewer empty state: tested independently when no published datasets are available
+    orig_pub_id = DATA_STORE.published_dataset_id
+    orig_sample_pub = DATA_STORE.registered_datasets.get("sample", {}).get("is_published")
+    try:
+        DATA_STORE.published_dataset_id = None
+        if "sample" in DATA_STORE.registered_datasets:
+            DATA_STORE.registered_datasets["sample"]["is_published"] = False
+
+        resp = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "empty"
+        assert "No approved and published dataset is currently available" in data["message"]
+        assert data["dataset_id"] is None
+        assert data["analysis_result"] is None
+    finally:
+        # Restore published dataset state safely
+        DATA_STORE.published_dataset_id = orig_pub_id
+        if "sample" in DATA_STORE.registered_datasets and orig_sample_pub is not None:
+            DATA_STORE.registered_datasets["sample"]["is_published"] = orig_sample_pub
 
 
 # ==============================================================================
@@ -60,7 +83,7 @@ def test_empty_state_when_no_dataset_analyzed(api_client):
 def test_analyst_analyzes_sample_and_viewer_accesses_it(api_client):
     """Verifies that when Analyst runs sample analysis, an authorized Viewer can retrieve approved aggregate results."""
     # 1. Analyst triggers benchmark sample analysis
-    analyst_run = api_client.post("/api/v1/analyze/sample?limit=50", headers=ANALYST_HEADERS)
+    analyst_run = api_client.post("/api/v1/analyze/sample?limit=500", headers=ANALYST_HEADERS)
     assert analyst_run.status_code == 200
     analyst_res = analyst_run.json()
     assert "summary_kpis" in analyst_res
@@ -113,8 +136,13 @@ def test_viewer_cannot_mutate_or_delete_backend_dataset(api_client):
 
 
 def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
-    """Verifies that Analyst and Admin can switch and clear active dataset on backend."""
-    # Analyst switches
+    """
+    Verifies per-user active dataset isolation:
+    - Analyst switches to sample -> Analyst gets sample.
+    - Admin clears their active dataset -> Admin gets empty state.
+    - Clearing Admin's active selection does NOT unpublish datasets or clear the Viewer's access.
+    """
+    # 1. Analyst switches active dataset
     switch_resp = api_client.post(
         "/api/v1/datasets/active",
         json={"dataset_id": "sample"},
@@ -122,8 +150,10 @@ def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
     )
     assert switch_resp.status_code == 200
     assert switch_resp.json()["status"] == "success"
+    an_resp = api_client.get("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    assert an_resp.json()["dataset_id"] == "sample"
 
-    # Admin clears
+    # 2. Admin clears active dataset
     clear_resp = api_client.delete(
         "/api/v1/datasets/active",
         headers=ADMIN_HEADERS
@@ -131,9 +161,17 @@ def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
     assert clear_resp.status_code == 200
     assert clear_resp.json()["status"] == "success"
 
-    # Confirm empty state afterwards
+    # Admin's own view is now empty
+    adm_resp = api_client.get("/api/v1/datasets/active", headers=ADMIN_HEADERS)
+    assert adm_resp.json()["status"] == "empty"
+    assert adm_resp.json()["dataset_id"] is None
+
+    # 3. Viewer still accesses published sample dataset independently (clearing Admin does not unpublish)
     v_resp = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
-    assert v_resp.json()["status"] == "empty"
+    assert v_resp.status_code == 200
+    assert v_resp.json()["status"] == "success"
+    assert v_resp.json()["dataset_id"] == "sample"
+    assert v_resp.json()["is_published"] is True
 
 
 # ==============================================================================
@@ -223,6 +261,10 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
     assert up_resp.status_code == 200
     up_res = up_resp.json()
     uploaded_cases = up_res["summary_kpis"]["total_cases"]
+    draft_id = up_res.get("dataset_id")
+    assert draft_id is not None
+    assert draft_id != "uploaded"
+    assert draft_id.startswith("upload_")
 
     # 2. Viewer calls EVERY aggregate endpoint and must get published data (NOT uploaded draft)
     # A) /api/v1/datasets/active
@@ -230,13 +272,13 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
     assert v_act.status_code == 200
     assert v_act.json()["dataset_id"] == "sample"
     assert v_act.json()["analysis_result"]["summary_kpis"]["total_cases"] == published_cases
-    assert v_act.json()["dataset_id"] != "uploaded"
+    assert v_act.json()["dataset_id"] != draft_id
 
     # B) /api/v1/datasets (listing)
     v_list = api_client.get("/api/v1/datasets", headers=VIEWER_HEADERS)
     assert v_list.status_code == 200
     dataset_ids = [d["dataset_id"] for d in v_list.json().get("datasets", [])]
-    assert "uploaded" not in dataset_ids, "Unpublished uploaded dataset must NOT be listed to Viewers"
+    assert draft_id not in dataset_ids, "Unpublished uploaded dataset must NOT be listed to Viewers"
     assert "sample" in dataset_ids
 
     # C) /api/v1/summary
@@ -268,35 +310,39 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
     assert v_jrn.status_code == 200
 
     # 3. Viewer gets 403 Forbidden accessing draft dataset directly
-    v_draft = api_client.get("/api/v1/datasets/uploaded", headers=VIEWER_HEADERS)
+    v_draft = api_client.get(f"/api/v1/datasets/{draft_id}", headers=VIEWER_HEADERS)
     assert v_draft.status_code == 403
     assert "Forbidden" in v_draft.json()["detail"]
 
     # 4. Analyst gets 403 Forbidden trying to publish
-    an_pub = api_client.post("/api/v1/datasets/uploaded/publish", headers=ANALYST_HEADERS)
+    an_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=ANALYST_HEADERS)
     assert an_pub.status_code == 403
 
     # Viewer gets 403 Forbidden trying to publish
-    v_pub = api_client.post("/api/v1/datasets/uploaded/publish", headers=VIEWER_HEADERS)
+    v_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=VIEWER_HEADERS)
     assert v_pub.status_code == 403
 
     # 5. Admin publishes the dataset
-    adm_pub = api_client.post("/api/v1/datasets/uploaded/publish", headers=ADMIN_HEADERS)
-    assert adm_pub.status_code == 200
-    assert adm_pub.json()["status"] == "success"
-    assert adm_pub.json()["is_published"] is True
+    try:
+        adm_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=ADMIN_HEADERS)
+        assert adm_pub.status_code == 200
+        assert adm_pub.json()["status"] == "success"
+        assert adm_pub.json()["is_published"] is True
 
-    # 6. After publish, Viewer sees the new dataset!
-    v_act_after = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
-    assert v_act_after.status_code == 200
-    assert v_act_after.json()["dataset_id"] == "uploaded"
-    assert v_act_after.json()["analysis_result"]["summary_kpis"]["total_cases"] == uploaded_cases
+        # 6. After publish, Viewer sees the new dataset!
+        v_act_after = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
+        assert v_act_after.status_code == 200
+        assert v_act_after.json()["dataset_id"] == draft_id
+        assert v_act_after.json()["analysis_result"]["summary_kpis"]["total_cases"] == uploaded_cases
 
-    # Viewer can now read /api/v1/datasets/uploaded
-    v_get_after = api_client.get("/api/v1/datasets/uploaded", headers=VIEWER_HEADERS)
-    assert v_get_after.status_code == 200
-    assert v_get_after.json()["dataset_id"] == "uploaded"
+        # Viewer can now read /api/v1/datasets/{draft_id}
+        v_get_after = api_client.get(f"/api/v1/datasets/{draft_id}", headers=VIEWER_HEADERS)
+        assert v_get_after.status_code == 200
+        assert v_get_after.json()["dataset_id"] == draft_id
 
-    # Viewer sees uploaded in list
-    v_list_after = api_client.get("/api/v1/datasets", headers=VIEWER_HEADERS)
-    assert any(d["dataset_id"] == "uploaded" for d in v_list_after.json().get("datasets", []))
+        # Viewer sees newly published dataset in list
+        v_list_after = api_client.get("/api/v1/datasets", headers=VIEWER_HEADERS)
+        assert any(d["dataset_id"] == draft_id for d in v_list_after.json().get("datasets", []))
+    finally:
+        # Cleanup: unpublish the uploaded dataset to restore baseline state
+        api_client.post(f"/api/v1/datasets/{draft_id}/unpublish", headers=ADMIN_HEADERS)

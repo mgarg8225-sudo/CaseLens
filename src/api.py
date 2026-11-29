@@ -30,7 +30,7 @@ import uuid
 import time
 import logging
 from enum import Enum
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional, Union, Set, Tuple
 from urllib.parse import urlparse
 from contextlib import asynccontextmanager
@@ -87,6 +87,16 @@ from src.database import (
     check_database_health,
     is_postgres_enabled,
     get_db_cursor,
+    get_draft_retention_days,
+)
+from src.repository import (
+    UserActiveDatasetRepository,
+    DatasetRepository,
+    AnalysisRepository,
+    is_valid_canonical_aggregates,
+    _local_store_lock,
+    _local_datasets,
+    _local_analyses,
 )
 
 
@@ -591,8 +601,9 @@ class DataStore:
                     an_res = None
                     total_cases = 0
                     if an_data and isinstance(an_data, dict):
-                        an_res = an_data.get("aggregates")
-                        if isinstance(an_res, dict):
+                        cand_res = an_data.get("aggregates")
+                        if is_valid_canonical_aggregates(cand_res):
+                            an_res = cand_res
                             total_cases = an_res.get("summary_kpis", {}).get("total_cases") or (
                                 an_res.get("funnel_stages", [{}])[0].get("display_count", 0) if an_res.get("funnel_stages") else 0
                             )
@@ -613,10 +624,14 @@ class DataStore:
                         self.registered_datasets[ds_id]["published_by"] = ds["published_by"]
                     if ds.get("published_at"):
                         self.registered_datasets[ds_id]["published_at"] = ds["published_at"]
-                    if not self.registered_datasets[ds_id].get("analysis_result"):
-                        an_data = AnalysisRepository.get_analysis(ds_id)
-                        if an_data and isinstance(an_data, dict) and an_data.get("aggregates"):
-                            self.registered_datasets[ds_id]["analysis_result"] = an_data["aggregates"]
+                    an_data = AnalysisRepository.get_analysis(ds_id)
+                    if an_data and isinstance(an_data, dict) and is_valid_canonical_aggregates(an_data.get("aggregates")):
+                        self.registered_datasets[ds_id]["analysis_result"] = an_data["aggregates"]
+                        an_total = an_data["aggregates"].get("summary_kpis", {}).get("total_cases") or (
+                            an_data["aggregates"].get("funnel_stages", [{}])[0].get("display_count", 0) if an_data["aggregates"].get("funnel_stages") else 0
+                        )
+                        if an_total:
+                            self.registered_datasets[ds_id]["total_cases"] = an_total
 
             # Authoritative Published Dataset Recovery
             pub_datasets = [d for d in pg_datasets if d.get("status") == "published"]
@@ -648,6 +663,8 @@ class DataStore:
 
         except Exception as e:
             logger.warning(f"Could not reconcile with persistent PostgreSQL storage: {e}")
+            if is_postgres_enabled():
+                raise
 
     def publish_dataset(self, dataset_id: str, user_id: str = "admin") -> bool:
         """Approves and publishes a dataset, making it available to Viewers."""
@@ -657,16 +674,21 @@ class DataStore:
         self.registered_datasets[dataset_id]["is_published"] = True
         self.registered_datasets[dataset_id]["published_at"] = now_ts
         self.registered_datasets[dataset_id]["published_by"] = user_id
+        self.registered_datasets[dataset_id]["expires_at"] = None
         self.published_dataset_id = dataset_id
         self.filter_cache.clear()
         self._persist_active_registry()
         return True
 
-    def unpublish_dataset(self, dataset_id: str, user_id: str = "admin") -> bool:
+    def unpublish_dataset(self, dataset_id: str, user_id: str = "admin", expires_at: Optional[str] = None) -> bool:
         """Revokes publication of a dataset."""
         if dataset_id not in self.registered_datasets:
             return False
         self.registered_datasets[dataset_id]["is_published"] = False
+        self.registered_datasets[dataset_id]["published_at"] = None
+        self.registered_datasets[dataset_id]["published_by"] = None
+        if expires_at:
+            self.registered_datasets[dataset_id]["expires_at"] = expires_at
         if self.published_dataset_id == dataset_id:
             next_pub_id = None
             for d_id, d_meta in self.registered_datasets.items():
@@ -695,6 +717,29 @@ class DataStore:
             return self.registered_datasets["sample"]
         self.published_dataset_id = None
         return None
+
+    def register_sample_benchmark(self, label: str, analysis_result: Dict[str, Any]):
+        """
+        Registers or updates the benchmark sample dataset in the in-memory compatibility cache
+        without modifying global active_dataset_id, published_dataset_id, or system ownership.
+        """
+        now_ts = datetime.now(timezone.utc).isoformat()
+        total_cases = (
+            analysis_result.get("summary_kpis", {}).get("total_cases")
+            or analysis_result.get("funnel", {}).get("total_cases", 0)
+        )
+        self.registered_datasets["sample"] = {
+            "dataset_id": "sample",
+            "dataset_label": label,
+            "analysis_result": analysis_result,
+            "total_cases": total_cases,
+            "updated_at": now_ts,
+            "updated_by": "system",
+            "created_by": "system",
+            "is_published": True
+        }
+        self.filter_cache.clear()
+        self._persist_active_registry()
 
     def set_active_dataset(
         self,
@@ -1142,6 +1187,53 @@ def sanitize_audit_details(
 # 7. FastAPI App Construction
 # ==============================================================================
 
+def ensure_sample_benchmark_initialized() -> Dict[str, Any]:
+    """
+    Idempotent lifecycle operation to initialize the canonical benchmark sample dataset.
+    1. Read existing sample dataset metadata and analysis from persistent storage.
+    2. Validate whether persisted analysis contains nonempty, valid aggregate data.
+    3. If valid, preserve it and hydrate into in-memory compatibility cache.
+    4. If missing or invalid, generate canonical default benchmark and initialize atomically.
+    5. Re-read authoritative persisted analysis after initialization and hydrate from that result.
+    """
+    ds = DatasetRepository.get_dataset("sample")
+    an = AnalysisRepository.get_analysis("sample")
+
+    has_valid_ds = (ds is not None and ds.get("status") == "published")
+    has_valid_an = (
+        an is not None
+        and is_valid_canonical_aggregates(an.get("aggregates"))
+    )
+
+    if has_valid_ds and has_valid_an:
+        canonical_label = ds.get("name") or "Benchmark Sample Dataset"
+        DATA_STORE.register_sample_benchmark(canonical_label, an["aggregates"])
+        return {"dataset": ds, "analysis": an}
+
+    # Generate default benchmark if missing or invalid
+    default_res = DATA_STORE._generate_default_sample_analysis()
+    total_cases = default_res.get("summary_kpis", {}).get("total_cases") or (
+        default_res.get("funnel_stages", [{}])[0].get("display_count", 60) if default_res.get("funnel_stages") else 60
+    )
+    label = f"Benchmark Sample Dataset ({total_cases:,} cases)"
+
+    init_res = DatasetRepository.initialize_canonical_sample_if_absent(
+        name=label,
+        aggregates=default_res
+    )
+
+    # Re-read authoritative persisted analysis and hydrate
+    auth_ds = DatasetRepository.get_dataset("sample") or init_res.get("dataset")
+    auth_an = AnalysisRepository.get_analysis("sample") or init_res.get("analysis")
+    if auth_an and is_valid_canonical_aggregates(auth_an.get("aggregates")):
+        auth_label = (auth_ds.get("name") if auth_ds else None) or label
+        DATA_STORE.register_sample_benchmark(auth_label, auth_an["aggregates"])
+    elif is_valid_canonical_aggregates(default_res):
+        DATA_STORE.register_sample_benchmark(label, default_res)
+
+    return {"dataset": auth_ds, "analysis": auth_an}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Modern lifespan event handler replacing deprecated @app.on_event handlers."""
@@ -1157,6 +1249,14 @@ async def lifespan(app: FastAPI):
     # Reconcile dataset registry with persistent PostgreSQL storage if enabled
     if is_postgres_enabled():
         DATA_STORE._reconcile_with_persistent_storage()
+
+    # Ensure canonical sample benchmark is initialized in persistent storage and cache
+    try:
+        ensure_sample_benchmark_initialized()
+    except Exception as e:
+        logger.error(f"Failed to ensure canonical sample benchmark initialized on startup: {e}")
+        if is_postgres_enabled():
+            raise
 
     # Step 1: Database schema initialization (must succeed before user provisioning)
     try:
@@ -1183,6 +1283,121 @@ async def lifespan(app: FastAPI):
         logger.warning("Judge user initialization skipped or encountered an issue: %s", str(e))
 
     yield
+
+
+def _is_draft_expired(expires_at: Any) -> bool:
+    """
+    Checks if a draft dataset is expired.
+    Drafts must have a valid unexpired expires_at timestamp.
+    If missing or malformed, fails closed (returns True).
+    """
+    if not expires_at:
+        return True
+    try:
+        if isinstance(expires_at, datetime):
+            exp_dt = expires_at
+        elif isinstance(expires_at, str):
+            clean_str = expires_at.replace("Z", "+00:00") if expires_at.endswith("Z") else expires_at
+            exp_dt = datetime.fromisoformat(clean_str)
+        else:
+            return True
+
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+
+        return exp_dt <= datetime.now(timezone.utc)
+    except Exception as e:
+        logger.warning(f"Failed to parse draft expires_at '{expires_at}': {e}")
+        return True
+
+
+def _resolve_published_dataset_info() -> Optional[Dict[str, Any]]:
+    """
+    Resolves the currently active approved and published dataset.
+    Checks DatasetRepository in repository-defined order for the first candidate with valid non-empty analysis.
+    In PostgreSQL-enabled mode, persistent repository errors propagate without fallback.
+    In local dev/test fallback mode, falls back to DATA_STORE only if no repository candidates exist.
+    """
+    if is_postgres_enabled():
+        published_datasets = DatasetRepository.list_datasets(status="published")
+        for pub in published_datasets:
+            if pub.get("id") == "sample" or pub.get("status") != "published":
+                continue
+            an = AnalysisRepository.get_analysis(pub["id"])
+            if an and an.get("aggregates") and isinstance(an.get("aggregates"), dict) and len(an["aggregates"]) > 0:
+                return {
+                    "dataset_id": pub["id"],
+                    "dataset_label": pub.get("name"),
+                    "updated_at": pub.get("published_at") or pub.get("created_at"),
+                    "updated_by": pub.get("published_by") or pub.get("created_by"),
+                    "is_published": True,
+                    "analysis_result": an["aggregates"]
+                }
+        # If no published custom dataset has valid analysis, resolve persistent canonical sample directly
+        s_ds = DatasetRepository.get_dataset("sample")
+        if s_ds and s_ds.get("status") == "published":
+            s_an = AnalysisRepository.get_analysis("sample")
+            if s_an and is_valid_canonical_aggregates(s_an.get("aggregates")):
+                return {
+                    "dataset_id": "sample",
+                    "dataset_label": s_ds.get("name") or "Benchmark Sample Dataset",
+                    "updated_at": s_ds.get("published_at") or s_ds.get("created_at"),
+                    "updated_by": s_ds.get("published_by") or s_ds.get("created_by") or "system",
+                    "is_published": True,
+                    "analysis_result": s_an["aggregates"]
+                }
+        return None
+
+    # In local/fallback mode (dev/testing):
+    # Lookup published datasets from local repository. Any exception (e.g. security violation,
+    # corrupt store, or unverified environment) propagates directly without suppression.
+    published_datasets = DatasetRepository.list_datasets(status="published")
+
+    # Case A: Local repository lookup succeeds and returns published candidates
+    if published_datasets:
+        # 1. Custom published datasets take precedence over baseline sample benchmark
+        for pub in published_datasets:
+            if pub.get("id") == "sample" or pub.get("status") != "published":
+                continue
+            # Analysis lookup error propagates directly without suppression
+            an = AnalysisRepository.get_analysis(pub["id"])
+            if an and an.get("aggregates") and isinstance(an.get("aggregates"), dict) and len(an["aggregates"]) > 0:
+                return {
+                    "dataset_id": pub["id"],
+                    "dataset_label": pub.get("name"),
+                    "updated_at": pub.get("published_at") or pub.get("created_at"),
+                    "updated_by": pub.get("published_by") or pub.get("created_by"),
+                    "is_published": True,
+                    "analysis_result": an["aggregates"]
+                }
+        # 2. If no custom published dataset has valid analysis, resolve persistent canonical sample directly
+        s_ds = DatasetRepository.get_dataset("sample")
+        if s_ds and s_ds.get("status") == "published":
+            s_an = AnalysisRepository.get_analysis("sample")
+            if s_an and is_valid_canonical_aggregates(s_an.get("aggregates")):
+                return {
+                    "dataset_id": "sample",
+                    "dataset_label": s_ds.get("name") or "Benchmark Sample Dataset",
+                    "updated_at": s_ds.get("published_at") or s_ds.get("created_at"),
+                    "updated_by": s_ds.get("published_by") or s_ds.get("created_by") or "system",
+                    "is_published": True,
+                    "analysis_result": s_an["aggregates"]
+                }
+        return None
+
+    # Case B: Local repository lookup succeeds and returns no candidates (empty collection)
+    # Fallback to DATA_STORE published dataset (e.g. fresh startup with bundled benchmark sample)
+    pub = DATA_STORE.get_published_dataset()
+    if pub and is_valid_canonical_aggregates(pub.get("analysis_result")):
+        return {
+            "dataset_id": pub["dataset_id"],
+            "dataset_label": pub.get("dataset_label"),
+            "updated_at": pub.get("updated_at"),
+            "updated_by": pub.get("updated_by"),
+            "is_published": True,
+            "analysis_result": pub["analysis_result"]
+        }
+    return None
 
 
 def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
@@ -2432,15 +2647,31 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         total_rows = sum(len(df) for df in dfs.values())
         total_cases = res.get("summary_kpis", {}).get("total_cases", 0)
 
-        DATA_STORE.set_active_dataset(
-            dataset_id="sample",
-            label=f"Benchmark Sample Dataset ({total_cases:,} cases)",
-            analysis_result=res,
-            user_id=user.user_id,
-            is_published=True
-        )
+        # Persistence rules:
+        # - limit == 500: creates or refreshes the canonical benchmark according to existing lifecycle contract.
+        # - limit != 500: returns request-specific analysis, but never overwrites canonical persisted analysis.
+        if limit == 500:
+            canonical_label = f"Benchmark Sample Dataset ({total_cases:,} cases)"
+            DatasetRepository.initialize_canonical_sample_if_absent(
+                name=canonical_label,
+                aggregates=res
+            )
+            AnalysisRepository.save_analysis("sample", aggregates=res)
+            DATA_STORE.register_sample_benchmark(canonical_label, res)
 
-        request.state.audit_details = {"event": "analyze_sample", "total_records": total_rows, "total_cases": total_cases}
+        # Activate canonical sample for requesting user session (never use global DataStore active mutation)
+        UserActiveDatasetRepository.set_sample(user.user_id)
+
+        # Response contract: include top-level dataset_id="sample"
+        res["dataset_id"] = "sample"
+
+        request.state.audit_details = {
+            "event": "analyze_sample",
+            "dataset_id": "sample",
+            "total_records": total_rows,
+            "total_cases": total_cases,
+            "limit": limit
+        }
         return sanitize_and_verify_payload(res, epsilon_cost=0.0, query_id="analyze_sample")
 
     @app.post("/api/v1/analyze/upload", tags=["Analyze Your Data"])
@@ -2490,16 +2721,57 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         res = analyze_uploaded_datasets(dfs, baseline_bottlenecks=baseline)
         total_cases = res.get("summary_kpis", {}).get("total_cases", 0)
 
-        DATA_STORE.set_active_dataset(
-            dataset_id="uploaded",
-            label=f"Uploaded CSVs ({total_cases:,} cases)",
-            analysis_result=res,
-            user_id=user.user_id,
-            is_published=False
-        )
+        # 1. Generate unique dataset ID
+        dataset_id = f"upload_{uuid.uuid4().hex[:12]}"
+        dataset_name = f"Uploaded CSVs ({total_cases:,} cases)"
 
-        request.state.audit_details = {"event": "analyze_upload", "total_records": total_rows, "total_cases": total_cases}
-        return sanitize_and_verify_payload(res, epsilon_cost=0.0, query_id="analyze_upload")
+        # 2. Expiration metadata
+        retention_days = get_draft_retention_days()
+        now_utc = datetime.now(timezone.utc)
+        expires_at = now_utc + timedelta(days=retention_days)
+
+        # 3. Authoritative atomic persistence: draft dataset + analysis aggregates + user active selection
+        try:
+            res_repo = DatasetRepository.create_analyzed_dataset_and_activate(
+                dataset_id=dataset_id,
+                name=dataset_name,
+                user_id=user.user_id,
+                analysis_aggregates=res,
+                expires_at=expires_at
+            )
+        except Exception as exc:
+            logger.error(f"Failed to persist uploaded dataset '{dataset_id}': {exc}", exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to persist uploaded dataset: {str(exc)}"
+            )
+
+        # 4. In-memory compatibility state: register under the generated unique ID
+        ds_rec = res_repo.get("dataset", {})
+        DATA_STORE.registered_datasets[dataset_id] = {
+            "dataset_id": dataset_id,
+            "dataset_label": dataset_name,
+            "analysis_result": res,
+            "total_cases": total_cases,
+            "updated_at": ds_rec.get("created_at") or now_utc.isoformat(),
+            "updated_by": user.user_id,
+            "created_by": user.user_id,
+            "is_published": False,
+            "expires_at": ds_rec.get("expires_at") or expires_at.isoformat()
+        }
+        DATA_STORE.filter_cache.clear()
+        DATA_STORE._persist_active_registry()
+
+        # 5. Response contract: preserve analysis payload and include generated dataset_id
+        res["dataset_id"] = dataset_id
+
+        request.state.audit_details = {
+            "event": "analyze_upload",
+            "dataset_id": dataset_id,
+            "total_records": total_rows,
+            "total_cases": total_cases
+        }
+        return sanitize_and_verify_payload(res, epsilon_cost=0.0, query_id=f"analyze_upload_{dataset_id}")
 
     @app.post("/api/v1/analyze/case", tags=["Analyze Your Data"])
     def analyze_single_case(
@@ -2551,16 +2823,65 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         user: UserContext = Depends(require_role(Role.VIEWER))
     ):
         """
-        Retrieves the active authorized dataset analysis for the caller's role.
-        Viewers MUST only ever receive the approved and published dataset (never drafts).
-        Admins and Analysts receive the active working dataset.
+        Retrieves the active authorized dataset analysis for the caller's session.
+        Viewers MUST only ever receive approved and published datasets (never drafts).
+        Admins and Analysts resolve per-user active dataset selection.
         """
-        if user.role == Role.VIEWER:
-            pub = DATA_STORE.get_published_dataset()
-            if not pub or not pub.get("analysis_result"):
+        # Resolve active dataset record for user
+        rec = UserActiveDatasetRepository.get_active(user.user_id)
+
+        # Branch 1: Explicitly cleared returns empty response; never restores published dataset
+        if rec and rec.explicitly_cleared:
+            return sanitize_and_verify_payload({
+                "status": "empty",
+                "message": "No dataset analyzed yet. Upload CSVs or run sample analysis to populate the dashboard." if user.role != Role.VIEWER else "No dataset analyzed yet. No approved and published dataset is currently available. An Administrator must review and publish an analyzed dataset before aggregate analytics become visible for viewing.",
+                "dataset_id": None,
+                "dataset_label": None,
+                "is_published": False,
+                "analysis_result": None
+            }, epsilon_cost=0.0, query_id="datasets_active_empty")
+
+        # Branch 2: Sample selection returns benchmark sample dataset
+        if rec and rec.is_sample:
+            an_repo = AnalysisRepository.get_analysis("sample")
+            ds_repo = DatasetRepository.get_dataset("sample")
+            sample_analysis = None
+            sample_label = "Benchmark Sample Dataset"
+            updated_at = None
+            updated_by = "system"
+
+            if an_repo and is_valid_canonical_aggregates(an_repo.get("aggregates")):
+                sample_analysis = an_repo["aggregates"]
+                sample_label = (ds_repo.get("name") if ds_repo else None) or DATA_STORE.registered_datasets.get("sample", {}).get("dataset_label") or "Benchmark Sample Dataset"
+                updated_at = (ds_repo.get("published_at") if ds_repo else None) or DATA_STORE.registered_datasets.get("sample", {}).get("updated_at")
+                updated_by = (ds_repo.get("published_by") if ds_repo else None) or "system"
+            else:
+                sample_meta = DATA_STORE.registered_datasets.get("sample")
+                if sample_meta and is_valid_canonical_aggregates(sample_meta.get("analysis_result")):
+                    sample_analysis = sample_meta["analysis_result"]
+                    sample_label = sample_meta.get("dataset_label") or "Benchmark Sample Dataset"
+                    updated_at = sample_meta.get("updated_at")
+                    updated_by = sample_meta.get("updated_by") or "system"
+                else:
+                    # Attempt atomic repair of sample benchmark
+                    try:
+                        init_res = ensure_sample_benchmark_initialized()
+                        rep_an = init_res.get("analysis")
+                        if rep_an and is_valid_canonical_aggregates(rep_an.get("aggregates")):
+                            sample_analysis = rep_an["aggregates"]
+                            rep_ds = init_res.get("dataset")
+                            sample_label = (rep_ds.get("name") if rep_ds else None) or "Benchmark Sample Dataset"
+                            updated_at = (rep_ds.get("published_at") if rep_ds else None) or datetime.now(timezone.utc).isoformat()
+                            updated_by = (rep_ds.get("published_by") if rep_ds else None) or "system"
+                    except Exception as e:
+                        logger.error(f"Failed to repair active sample benchmark: {e}")
+                        if is_postgres_enabled():
+                            raise
+
+            if sample_analysis is None or not is_valid_canonical_aggregates(sample_analysis):
                 return sanitize_and_verify_payload({
                     "status": "empty",
-                    "message": "No dataset analyzed yet. No approved and published dataset is currently available. An Administrator must review and publish an analyzed dataset before aggregate analytics become visible for viewing.",
+                    "message": "No dataset analyzed yet. The benchmark sample dataset is currently unavailable." if user.role != Role.VIEWER else "No dataset analyzed yet. No approved and published dataset is currently available.",
                     "dataset_id": None,
                     "dataset_label": None,
                     "is_published": False,
@@ -2569,35 +2890,85 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
 
             payload = {
                 "status": "success",
-                "dataset_id": pub["dataset_id"],
-                "dataset_label": pub.get("dataset_label"),
-                "updated_at": pub.get("updated_at"),
-                "updated_by": pub.get("updated_by"),
+                "dataset_id": "sample",
+                "dataset_label": sample_label,
+                "updated_at": rec.updated_at.isoformat() if rec.updated_at and hasattr(rec.updated_at, "isoformat") else (str(rec.updated_at) if rec.updated_at else updated_at),
+                "updated_by": updated_by,
                 "is_published": True,
-                "analysis_result": pub["analysis_result"]
+                "analysis_result": sample_analysis
             }
             return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id="datasets_active")
 
-        # Admin and Analyst receive the active working dataset
-        if not DATA_STORE.active_dataset_id or not DATA_STORE.active_analysis_result:
+        # Branch 3: Custom dataset selection resolves metadata and analysis from repositories
+        if rec and rec.active_dataset_id is not None:
+            ds_id = rec.active_dataset_id
+            ds = DatasetRepository.get_dataset(ds_id)
+            is_stale = False
+
+            if not ds:
+                is_stale = True
+            else:
+                ds_status = ds.get("status")
+                if ds_status == "published":
+                    pass
+                elif ds_status == "draft":
+                    if user.role == Role.VIEWER:
+                        is_stale = True
+                    elif _is_draft_expired(ds.get("expires_at")):
+                        is_stale = True
+                    elif user.role != Role.ADMIN and str(ds.get("created_by") or "") != str(user.user_id):
+                        is_stale = True
+                else:
+                    is_stale = True
+
+            if not is_stale:
+                an = AnalysisRepository.get_analysis(ds_id)
+                if not an or not an.get("aggregates"):
+                    is_stale = True
+
+            if is_stale:
+                UserActiveDatasetRepository.reset_to_initial(user.user_id)
+                return sanitize_and_verify_payload({
+                    "status": "empty",
+                    "message": "No dataset analyzed yet. Upload CSVs or run sample analysis to populate the dashboard." if user.role != Role.VIEWER else "No dataset analyzed yet. No approved and published dataset is currently available. An Administrator must review and publish an analyzed dataset before aggregate analytics become visible for viewing.",
+                    "dataset_id": None,
+                    "dataset_label": None,
+                    "is_published": False,
+                    "analysis_result": None
+                }, epsilon_cost=0.0, query_id="datasets_active_empty")
+
+            is_pub = (ds.get("status") == "published")
+            payload = {
+                "status": "success",
+                "dataset_id": ds["id"],
+                "dataset_label": ds.get("name"),
+                "updated_at": ds.get("published_at") or ds.get("created_at") or (rec.updated_at.isoformat() if rec.updated_at and hasattr(rec.updated_at, "isoformat") else (str(rec.updated_at) if rec.updated_at else None)),
+                "updated_by": ds.get("published_by") or ds.get("created_by"),
+                "is_published": is_pub,
+                "analysis_result": an["aggregates"]
+            }
+            return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id="datasets_active")
+
+        # Branch 4: Initial unselected state follows published-dataset default behavior
+        pub = _resolve_published_dataset_info()
+        if not pub or not pub.get("analysis_result"):
             return sanitize_and_verify_payload({
                 "status": "empty",
-                "message": "No dataset analyzed yet. Upload CSVs or run sample analysis to populate the dashboard.",
+                "message": "No dataset analyzed yet. Upload CSVs or run sample analysis to populate the dashboard." if user.role != Role.VIEWER else "No dataset analyzed yet. No approved and published dataset is currently available. An Administrator must review and publish an analyzed dataset before aggregate analytics become visible for viewing.",
                 "dataset_id": None,
                 "dataset_label": None,
                 "is_published": False,
                 "analysis_result": None
             }, epsilon_cost=0.0, query_id="datasets_active_empty")
 
-        is_pub = DATA_STORE.registered_datasets.get(DATA_STORE.active_dataset_id, {}).get("is_published", False)
         payload = {
             "status": "success",
-            "dataset_id": DATA_STORE.active_dataset_id,
-            "dataset_label": DATA_STORE.active_dataset_label,
-            "updated_at": DATA_STORE.active_dataset_updated_at,
-            "updated_by": DATA_STORE.active_dataset_updated_by,
-            "is_published": is_pub,
-            "analysis_result": DATA_STORE.active_analysis_result
+            "dataset_id": pub["dataset_id"],
+            "dataset_label": pub.get("dataset_label"),
+            "updated_at": pub.get("updated_at"),
+            "updated_by": pub.get("updated_by"),
+            "is_published": True,
+            "analysis_result": pub["analysis_result"]
         }
         return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id="datasets_active")
 
@@ -2607,27 +2978,174 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     ):
         """
         Lists registered approved datasets available for viewing.
-        Viewers only see datasets where is_published is True.
-        Admins and Analysts see all registered datasets (drafts and published).
+        Enforces strict per-user ownership and role-based filtering:
+        - Viewers: only approved and published datasets (is_published == True).
+        - Analysts: approved and published datasets plus their own unexpired drafts.
+        - Admins: approved and published datasets plus all unexpired drafts.
+        - Expired drafts: strictly excluded for all roles.
+        Resolves per-user active dataset state exactly once to populate is_active and active_dataset_id.
         """
+        # 1. Resolve requesting user's active dataset state exactly once
+        rec = UserActiveDatasetRepository.get_active(user.user_id)
+        active_dataset_id = None
+        if rec:
+            if rec.explicitly_cleared:
+                active_dataset_id = None
+            elif rec.is_sample:
+                active_dataset_id = "sample"
+            elif rec.active_dataset_id is not None:
+                ds_id = rec.active_dataset_id
+                ds_candidate = DatasetRepository.get_dataset(ds_id)
+                is_valid = True
+                if not ds_candidate:
+                    if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets:
+                        ds_candidate = {
+                            "id": ds_id,
+                            "status": "published" if DATA_STORE.registered_datasets[ds_id].get("is_published") else "draft",
+                            "created_by": DATA_STORE.registered_datasets[ds_id].get("created_by") or DATA_STORE.registered_datasets[ds_id].get("updated_by"),
+                            "expires_at": DATA_STORE.registered_datasets[ds_id].get("expires_at")
+                        }
+                    else:
+                        is_valid = False
+
+                if is_valid and ds_candidate:
+                    c_status = ds_candidate.get("status")
+                    if c_status == "draft":
+                        if user.role == Role.VIEWER:
+                            is_valid = False
+                        elif _is_draft_expired(ds_candidate.get("expires_at")):
+                            is_valid = False
+                        elif user.role != Role.ADMIN and str(ds_candidate.get("created_by") or "") != str(user.user_id):
+                            is_valid = False
+                    elif c_status != "published":
+                        is_valid = False
+
+                if is_valid:
+                    an_candidate = AnalysisRepository.get_analysis(ds_id)
+                    if not an_candidate or not an_candidate.get("aggregates"):
+                        if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets and DATA_STORE.registered_datasets[ds_id].get("analysis_result"):
+                            pass
+                        else:
+                            is_valid = False
+
+                if is_valid:
+                    active_dataset_id = ds_id
+                else:
+                    UserActiveDatasetRepository.reset_to_initial(user.user_id)
+                    active_dataset_id = None
+            else:
+                pub_info = _resolve_published_dataset_info()
+                active_dataset_id = pub_info["dataset_id"] if pub_info else None
+        else:
+            pub_info = _resolve_published_dataset_info()
+            active_dataset_id = pub_info["dataset_id"] if pub_info else None
+
+        # 2. Gather candidates from DatasetRepository and local fallback
+        repo_datasets = DatasetRepository.list_datasets()
+        seen_ids = set()
+        candidates = []
+        for d in repo_datasets:
+            d_id = str(d["id"])
+            seen_ids.add(d_id)
+            candidates.append({
+                "dataset_id": d_id,
+                "dataset_label": d.get("name"),
+                "status": d.get("status"),
+                "created_by": d.get("created_by"),
+                "created_at": d.get("created_at"),
+                "published_at": d.get("published_at"),
+                "published_by": d.get("published_by"),
+                "expires_at": d.get("expires_at"),
+                "is_published": (d.get("status") == "published")
+            })
+
+        # Ensure registered and published benchmark sample dataset from DATA_STORE is universally available
+        if "sample" not in seen_ids and "sample" in DATA_STORE.registered_datasets:
+            s_meta = DATA_STORE.registered_datasets["sample"]
+            if s_meta.get("is_published", False):
+                seen_ids.add("sample")
+                candidates.append({
+                    "dataset_id": "sample",
+                    "dataset_label": s_meta.get("dataset_label") or "Benchmark Sample Dataset",
+                    "status": "published",
+                    "created_by": s_meta.get("created_by") or s_meta.get("updated_by") or "system",
+                    "created_at": s_meta.get("updated_at"),
+                    "published_at": s_meta.get("updated_at"),
+                    "published_by": s_meta.get("updated_by") or "system",
+                    "expires_at": None,
+                    "is_published": True,
+                    "total_cases": s_meta.get("total_cases", 60)
+                })
+
+        if not is_postgres_enabled():
+            for d_id, d_meta in DATA_STORE.registered_datasets.items():
+                if d_id not in seen_ids:
+                    seen_ids.add(d_id)
+                    is_pub = bool(d_meta.get("is_published", False))
+                    candidates.append({
+                        "dataset_id": d_id,
+                        "dataset_label": d_meta.get("dataset_label"),
+                        "status": "published" if is_pub else "draft",
+                        "created_by": d_meta.get("created_by") or d_meta.get("updated_by") or "system",
+                        "created_at": d_meta.get("updated_at"),
+                        "published_at": d_meta.get("updated_at") if is_pub else None,
+                        "published_by": d_meta.get("updated_by") if is_pub else None,
+                        "expires_at": d_meta.get("expires_at"),
+                        "is_published": is_pub,
+                        "total_cases": d_meta.get("total_cases", 0)
+                    })
+
+        # 3. Filter items according to strict role and expiration rules
         items = []
-        for d_id, d_meta in DATA_STORE.registered_datasets.items():
-            is_pub = d_meta.get("is_published", False)
-            if user.role == Role.VIEWER and not is_pub:
-                continue
-            is_act = (d_id == DATA_STORE.published_dataset_id) if user.role == Role.VIEWER else (d_id == DATA_STORE.active_dataset_id)
+        for cand in candidates:
+            is_pub = cand["is_published"]
+            status_val = cand.get("status")
+
+            if is_pub or status_val == "published":
+                # Published datasets are accessible to all roles
+                pass
+            else:
+                # Draft dataset handling
+                if user.role == Role.VIEWER:
+                    continue
+                # Expired drafts are excluded for all roles (including Admin)
+                if _is_draft_expired(cand.get("expires_at")):
+                    continue
+                # Analyst only sees their own drafts (governed strictly by immutable created_by)
+                if user.role != Role.ADMIN and str(cand.get("created_by") or "") != str(user.user_id):
+                    continue
+
+            d_id = cand["dataset_id"]
+            is_act = (active_dataset_id is not None and d_id == active_dataset_id)
+
+            total_cases = cand.get("total_cases")
+            if total_cases is None:
+                if d_id in DATA_STORE.registered_datasets:
+                    total_cases = DATA_STORE.registered_datasets[d_id].get("total_cases", 0)
+                else:
+                    an = AnalysisRepository.get_analysis(d_id)
+                    if an and isinstance(an.get("aggregates"), dict):
+                        aggr = an["aggregates"]
+                        total_cases = aggr.get("summary_kpis", {}).get("total_cases", 0) or (
+                            aggr.get("funnel_stages", [{}])[0].get("display_count", 0) if aggr.get("funnel_stages") else 0
+                        )
+                    else:
+                        total_cases = 0
+
+            updated_at = cand.get("published_at") or cand.get("created_at")
+
             items.append({
                 "dataset_id": d_id,
-                "dataset_label": d_meta.get("dataset_label"),
-                "total_cases": d_meta.get("total_cases", 0),
-                "updated_at": d_meta.get("updated_at"),
+                "dataset_label": cand.get("dataset_label"),
+                "total_cases": total_cases or 0,
+                "updated_at": updated_at,
                 "is_active": is_act,
                 "is_published": is_pub
             })
-        active_id = DATA_STORE.published_dataset_id if user.role == Role.VIEWER else DATA_STORE.active_dataset_id
+
         return sanitize_and_verify_payload({
             "status": "success",
-            "active_dataset_id": active_id,
+            "active_dataset_id": active_dataset_id,
             "datasets": items
         }, epsilon_cost=0.0, query_id="datasets_list")
 
@@ -2638,29 +3156,131 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     ):
         """
         Retrieves a registered dataset analysis by dataset_id.
-        Viewers receive 403 Forbidden if the dataset has not been approved and published.
+        Enforces strict per-user ownership and role-based access:
+        - Viewers: 403 Forbidden on unpublished drafts.
+        - Analysts: 403 Forbidden on another user's unpublished draft (governed strictly by immutable created_by).
+        - Admins: Allowed on unexpired drafts.
+        - Authorization evaluated before expiration to prevent ID probing / status disclosure.
+        - Expired drafts: 410 Gone for authorized users (owning Analyst, Admin).
+        - Synthetic sample: Served directly from registered published sample across all modes.
+        - Missing dataset or analysis: 404 Not Found.
         """
-        if dataset_id not in DATA_STORE.registered_datasets:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Dataset '{dataset_id}' not found in registered datasets."
-            )
-        target = DATA_STORE.registered_datasets[dataset_id]
-        if user.role == Role.VIEWER and not target.get("is_published", False):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: Dataset has not been approved and published by an Administrator."
-            )
+        d_id = dataset_id.strip()
+
+        # 1. Synthetic sample dataset handling (universal across PostgreSQL and local modes)
+        if d_id == "sample":
+            s_meta = DATA_STORE.registered_datasets.get("sample")
+            an_res = s_meta.get("analysis_result") if s_meta else None
+            if not is_valid_canonical_aggregates(an_res):
+                # Attempt atomic repair of sample benchmark
+                try:
+                    init_res = ensure_sample_benchmark_initialized()
+                    rep_an = init_res.get("analysis")
+                    if rep_an and is_valid_canonical_aggregates(rep_an.get("aggregates")):
+                        an_res = rep_an["aggregates"]
+                        s_meta = DATA_STORE.registered_datasets.get("sample") or {}
+                except Exception as e:
+                    logger.error(f"Failed to repair sample dataset: {e}")
+                    if is_postgres_enabled():
+                        raise
+
+            if not is_valid_canonical_aggregates(an_res):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Canonical sample benchmark aggregates are invalid and repair could not be completed."
+                )
+
+            sample_label = (s_meta.get("dataset_label") if s_meta else None) or "Benchmark Sample Dataset"
+            updated_at = (s_meta.get("updated_at") if s_meta else None) or datetime.now(timezone.utc).isoformat()
+            updated_by = (s_meta.get("updated_by") if s_meta else None) or "system"
+
+            payload = {
+                "status": "success",
+                "dataset_id": "sample",
+                "dataset_label": sample_label,
+                "updated_at": updated_at,
+                "updated_by": updated_by,
+                "is_published": True,
+                "analysis_result": an_res
+            }
+            return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id="datasets_get_sample")
+
+        # 2. Authoritative metadata retrieval via DatasetRepository
+        ds = DatasetRepository.get_dataset(d_id)
+        from_repo = True
+
+        if not ds:
+            # Local fallback (only in local dev/test mode)
+            if not is_postgres_enabled() and d_id in DATA_STORE.registered_datasets:
+                target = DATA_STORE.registered_datasets[d_id]
+                ds = {
+                    "id": d_id,
+                    "name": target.get("dataset_label"),
+                    "status": "published" if target.get("is_published") else "draft",
+                    "created_by": target.get("created_by"),
+                    "created_at": target.get("updated_at"),
+                    "published_at": target.get("updated_at") if target.get("is_published") else None,
+                    "published_by": target.get("updated_by") if target.get("is_published") else None,
+                    "expires_at": target.get("expires_at")
+                }
+                from_repo = False
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Dataset '{d_id}' not found in registered datasets."
+                )
+
+        is_pub = (ds.get("status") == "published")
+
+        # 3. Access control & authorization (evaluated BEFORE expiration to prevent probe leaks)
+        if not is_pub:
+            # A. Viewers never have access to unpublished drafts
+            if user.role == Role.VIEWER:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Dataset has not been approved and published by an Administrator."
+                )
+            # B. Analysts only have access to their own drafts (governed strictly by immutable created_by)
+            creator = ds.get("created_by")
+            if user.role != Role.ADMIN and (not creator or str(creator) != str(user.user_id)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: You do not have access to this draft dataset."
+                )
+            # C. Check expiration only AFTER authorization is confirmed
+            if _is_draft_expired(ds.get("expires_at")):
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail=f"Dataset draft '{d_id}' has expired and cannot be accessed."
+                )
+
+        # 4. Analysis retrieval scoped to verified dataset
+        if from_repo:
+            an = AnalysisRepository.get_analysis(d_id)
+            if not an or not isinstance(an.get("aggregates"), dict) or len(an["aggregates"]) == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Analysis results for dataset '{d_id}' not found."
+                )
+            an_aggregates = an["aggregates"]
+        else:
+            an_aggregates = DATA_STORE.registered_datasets[d_id].get("analysis_result")
+            if not an_aggregates or not isinstance(an_aggregates, dict) or len(an_aggregates) == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Analysis results for dataset '{d_id}' not found."
+                )
+
         payload = {
             "status": "success",
-            "dataset_id": dataset_id,
-            "dataset_label": target.get("dataset_label"),
-            "updated_at": target.get("updated_at"),
-            "updated_by": target.get("updated_by"),
-            "is_published": target.get("is_published", False),
-            "analysis_result": target.get("analysis_result")
+            "dataset_id": d_id,
+            "dataset_label": ds.get("name"),
+            "updated_at": ds.get("published_at") or ds.get("created_at"),
+            "updated_by": ds.get("published_by") or ds.get("created_by"),
+            "is_published": is_pub,
+            "analysis_result": an_aggregates
         }
-        return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id=f"datasets_get_{dataset_id}")
+        return sanitize_and_verify_payload(payload, epsilon_cost=0.0, query_id=f"datasets_get_{d_id}")
 
     @app.post("/api/v1/datasets/{dataset_id}/publish", tags=["Datasets (Admin Only)"])
     def publish_dataset_endpoint(
@@ -2671,39 +3291,137 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         Approves and publishes an analyzed dataset, making its aggregate results available to Viewers.
         Accessible exclusively to Administrators (Analysts and Viewers receive 403 Forbidden).
         """
-        if dataset_id not in DATA_STORE.registered_datasets:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Dataset '{dataset_id}' not found in registered datasets."
-            )
+        d_id = dataset_id.strip()
 
-        # 1. PostgreSQL write-first (if persistent postgres is enabled and dataset exists in PostgreSQL)
-        if is_postgres_enabled():
-            from src.repository import DatasetRepository
-            pg_ds = DatasetRepository.get_dataset(dataset_id)
-            if pg_ds:
-                ok = DatasetRepository.publish_dataset(dataset_id, published_by=user.user_id)
-                if not ok:
-                    raise HTTPException(
-                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                        detail=f"Failed to publish dataset '{dataset_id}' in persistent storage."
-                    )
-
-        # 2. In-memory sync second
-        success = DATA_STORE.publish_dataset(dataset_id, user_id=user.user_id)
-        if not success:
+        if d_id == "sample":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to publish dataset '{dataset_id}'."
+                detail="Cannot publish dataset 'sample': Benchmark sample dataset is a permanent system baseline and is inherently published."
             )
-        target = DATA_STORE.registered_datasets[dataset_id]
+
+        # 1. Authoritative existence check via DatasetRepository
+        ds = DatasetRepository.get_dataset(d_id)
+        from_repo = True
+
+        if not ds:
+            # Local dev fallback only when postgres is disabled
+            if not is_postgres_enabled() and d_id in DATA_STORE.registered_datasets:
+                target = DATA_STORE.registered_datasets[d_id]
+                ds = {
+                    "id": d_id,
+                    "name": target.get("dataset_label"),
+                    "status": "published" if target.get("is_published") else "draft",
+                    "created_by": target.get("created_by"),
+                    "created_at": target.get("updated_at"),
+                    "published_at": target.get("updated_at") if target.get("is_published") else None,
+                    "published_by": target.get("updated_by") if target.get("is_published") else None,
+                    "expires_at": target.get("expires_at")
+                }
+                from_repo = False
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Dataset '{d_id}' not found in registered datasets."
+                )
+
+        # 2. Reject expired, missing, or malformed draft expiration metadata (cannot resurrect expired drafts)
+        if ds.get("status") == "draft":
+            if _is_draft_expired(ds.get("expires_at")):
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail=f"Dataset draft '{d_id}' has expired and cannot be published."
+                )
+
+        # 3. Retrieve analysis and require valid nonempty aggregates
+        an = AnalysisRepository.get_analysis(d_id)
+        if an and isinstance(an, dict) and an.get("aggregates"):
+            an_aggregates = an["aggregates"]
+        elif not is_postgres_enabled() and d_id in DATA_STORE.registered_datasets:
+            an_aggregates = DATA_STORE.registered_datasets[d_id].get("analysis_result")
+        elif d_id in DATA_STORE.registered_datasets:
+            an_aggregates = DATA_STORE.registered_datasets[d_id].get("analysis_result")
+        else:
+            an_aggregates = None
+
+        if not an_aggregates or not isinstance(an_aggregates, dict) or len(an_aggregates) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot publish dataset '{d_id}': analysis results are missing or contain empty aggregates."
+            )
+
+        # 4. Persistence write-first: update repository before in-memory state
+        if is_postgres_enabled():
+            try:
+                ok = DatasetRepository.publish_dataset(d_id, published_by=user.user_id, get_cursor_fn=get_db_cursor)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to publish dataset '{d_id}' in persistent storage: {str(exc)}"
+                )
+            if not ok:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to publish dataset '{d_id}' in persistent storage."
+                )
+        else:
+            # Local fallback: update repository and ensure _local_datasets and _local_analyses are synchronized
+            DatasetRepository.publish_dataset(d_id, published_by=user.user_id)
+            with _local_store_lock:
+                now_ts = datetime.now(timezone.utc).isoformat()
+                _local_datasets[d_id] = {
+                    "id": d_id,
+                    "name": ds.get("name"),
+                    "status": "published",
+                    "created_by": ds.get("created_by"),
+                    "created_at": ds.get("created_at") or now_ts,
+                    "published_by": user.user_id,
+                    "published_at": now_ts,
+                    "expires_at": None
+                }
+                if an_aggregates:
+                    _local_analyses[d_id] = {
+                        "dataset_id": d_id,
+                        "linked_pairs": None,
+                        "timelines": None,
+                        "aggregates": an_aggregates,
+                        "created_at": now_ts
+                    }
+
+        # 5. In-memory compatibility synchronization
+        if d_id in DATA_STORE.registered_datasets:
+            success = DATA_STORE.publish_dataset(d_id, user_id=user.user_id)
+            if not success:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Failed to publish dataset '{d_id}'."
+                )
+        else:
+            now_ts = datetime.now(timezone.utc).isoformat()
+            DATA_STORE.registered_datasets[d_id] = {
+                "dataset_id": d_id,
+                "dataset_label": ds.get("name"),
+                "analysis_result": an_aggregates,
+                "total_cases": an_aggregates.get("summary_kpis", {}).get("total_cases", 0) if isinstance(an_aggregates, dict) else 0,
+                "updated_at": now_ts,
+                "updated_by": user.user_id,
+                "published_by": user.user_id,
+                "published_at": now_ts,
+                "created_by": ds.get("created_by"),
+                "is_published": True,
+                "expires_at": None
+            }
+            DATA_STORE.published_dataset_id = d_id
+            DATA_STORE.filter_cache.clear()
+            DATA_STORE._persist_active_registry()
+
+        dataset_label = ds.get("name") or DATA_STORE.registered_datasets.get(d_id, {}).get("dataset_label")
         return sanitize_and_verify_payload({
             "status": "success",
-            "message": f"Dataset '{dataset_id}' successfully approved and published for Viewers.",
-            "dataset_id": dataset_id,
-            "dataset_label": target.get("dataset_label"),
+            "message": f"Dataset '{d_id}' successfully approved and published for Viewers.",
+            "dataset_id": d_id,
+            "dataset_label": dataset_label,
             "is_published": True
-        }, epsilon_cost=0.0, query_id=f"datasets_publish_{dataset_id}")
+        }, epsilon_cost=0.0, query_id=f"datasets_publish_{d_id}")
 
     @app.post("/api/v1/datasets/{dataset_id}/unpublish", tags=["Datasets (Admin Only)"])
     def unpublish_dataset_endpoint(
@@ -2711,49 +3429,111 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         user: UserContext = Depends(require_role(Role.ADMIN))
     ):
         """
-        Revokes publication of an analyzed dataset.
+        Revokes publication of an analyzed dataset, reverting status to 'draft'.
         Accessible exclusively to Administrators (Analysts and Viewers receive 403 Forbidden).
         """
-        if dataset_id not in DATA_STORE.registered_datasets:
+        d_id = dataset_id.strip()
+
+        if d_id == "sample":
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Dataset '{dataset_id}' not found in registered datasets."
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot unpublish dataset 'sample': Benchmark sample dataset is a permanent system baseline and cannot be unpublished."
             )
 
-        # 1. PostgreSQL write-first (if persistent postgres is enabled and dataset exists in PostgreSQL)
-        if is_postgres_enabled():
-            from src.repository import DatasetRepository
-            pg_ds = DatasetRepository.get_dataset(dataset_id)
-            if pg_ds:
-                try:
-                    with get_db_cursor(commit=True) as cur:
-                        cur.execute(
-                            """
-                            UPDATE public.datasets
-                            SET status = 'draft',
-                                published_by = NULL,
-                                published_at = NULL
-                            WHERE id = %s;
-                            """,
-                            (dataset_id,)
-                        )
-                        if cur.rowcount == 0:
-                            raise RuntimeError(f"Database update affected 0 rows for dataset '{dataset_id}'")
-                except Exception as e:
-                    logger.error(f"Failed to unpublish dataset '{dataset_id}' in persistent storage: {e}")
-                    raise HTTPException(
-                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                        detail=f"Failed to unpublish dataset '{dataset_id}' in persistent storage."
-                    )
+        # 1. Authoritative existence check via DatasetRepository
+        ds = DatasetRepository.get_dataset(d_id)
+        from_repo = True
 
-        # 2. In-memory sync second
-        DATA_STORE.unpublish_dataset(dataset_id, user_id=user.user_id)
+        if not ds:
+            # Local dev fallback only when postgres is disabled
+            if not is_postgres_enabled() and d_id in DATA_STORE.registered_datasets:
+                target = DATA_STORE.registered_datasets[d_id]
+                ds = {
+                    "id": d_id,
+                    "name": target.get("dataset_label"),
+                    "status": "published" if target.get("is_published") else "draft",
+                    "created_by": target.get("created_by"),
+                    "created_at": target.get("updated_at"),
+                    "published_at": target.get("updated_at") if target.get("is_published") else None,
+                    "published_by": target.get("updated_by") if target.get("is_published") else None,
+                    "expires_at": target.get("expires_at")
+                }
+                from_repo = False
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Dataset '{d_id}' not found in registered datasets."
+                )
+
+        # 2. Persistence write-first: update DatasetRepository before in-memory state
+        retention_days = get_draft_retention_days()
+        now_ts = datetime.now(timezone.utc)
+        restored_expires_at = (now_ts + timedelta(days=retention_days)).isoformat()
+
+        if is_postgres_enabled():
+            try:
+                ok = DatasetRepository.unpublish_dataset(
+                    d_id,
+                    retention_days=retention_days,
+                    get_cursor_fn=get_db_cursor
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to unpublish dataset '{d_id}' in persistent storage: {str(exc)}"
+                )
+            if not ok:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to unpublish dataset '{d_id}' in persistent storage."
+                )
+        else:
+            # Local fallback: update repository and ensure _local_datasets is synchronized
+            DatasetRepository.unpublish_dataset(d_id, retention_days=retention_days)
+            with _local_store_lock:
+                _local_datasets[d_id] = {
+                    "id": d_id,
+                    "name": ds.get("name"),
+                    "status": "draft",
+                    "created_by": ds.get("created_by"),
+                    "created_at": ds.get("created_at") or now_ts.isoformat(),
+                    "published_by": None,
+                    "published_at": None,
+                    "expires_at": restored_expires_at
+                }
+
+        # 3. In-memory compatibility synchronization
+        if d_id in DATA_STORE.registered_datasets:
+            DATA_STORE.registered_datasets[d_id]["expires_at"] = restored_expires_at
+            try:
+                DATA_STORE.unpublish_dataset(d_id, user_id=user.user_id, expires_at=restored_expires_at)
+            except TypeError:
+                DATA_STORE.unpublish_dataset(d_id, user_id=user.user_id)
+        else:
+            an = AnalysisRepository.get_analysis(d_id)
+            an_aggregates = an.get("aggregates") if (an and isinstance(an, dict)) else {}
+            DATA_STORE.registered_datasets[d_id] = {
+                "dataset_id": d_id,
+                "dataset_label": ds.get("name"),
+                "analysis_result": an_aggregates,
+                "total_cases": an_aggregates.get("summary_kpis", {}).get("total_cases", 0) if isinstance(an_aggregates, dict) else 0,
+                "updated_at": now_ts.isoformat(),
+                "updated_by": user.user_id,
+                "created_by": ds.get("created_by"),
+                "is_published": False,
+                "expires_at": restored_expires_at
+            }
+            if DATA_STORE.published_dataset_id == d_id:
+                DATA_STORE.published_dataset_id = "sample" if "sample" in DATA_STORE.registered_datasets and DATA_STORE.registered_datasets["sample"].get("is_published") else None
+            DATA_STORE.filter_cache.clear()
+            DATA_STORE._persist_active_registry()
+
         return sanitize_and_verify_payload({
             "status": "success",
-            "message": f"Dataset '{dataset_id}' publication revoked.",
-            "dataset_id": dataset_id,
+            "message": f"Dataset '{d_id}' publication revoked.",
+            "dataset_id": d_id,
             "is_published": False
-        }, epsilon_cost=0.0, query_id=f"datasets_unpublish_{dataset_id}")
+        }, epsilon_cost=0.0, query_id=f"datasets_unpublish_{d_id}")
 
     @app.post("/api/v1/datasets/active", tags=["Datasets (Analyst+)"])
     def activate_registered_dataset_endpoint(
@@ -2761,31 +3541,53 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         user: UserContext = Depends(require_role(Role.ANALYST))
     ):
         """
-        Selects and activates a registered dataset.
+        Selects and activates a registered dataset for the authenticated user session.
         Accessible exclusively to Institutional Analysts and Administrators (Viewers receive 403).
         """
-        d_id = request_body.dataset_id
+        d_id = request_body.dataset_id.strip()
 
-        if d_id not in DATA_STORE.registered_datasets:
+        if d_id == "sample":
+            UserActiveDatasetRepository.set_sample(user.user_id)
+            sample_label = DATA_STORE.registered_datasets.get("sample", {}).get("dataset_label") or "Benchmark Sample Dataset"
+            return sanitize_and_verify_payload({
+                "status": "success",
+                "message": f"Active dataset switched to '{sample_label}'.",
+                "dataset_id": "sample",
+                "dataset_label": sample_label
+            }, epsilon_cost=0.0, query_id="datasets_activate")
+
+        ds = DatasetRepository.get_dataset(d_id)
+        if not ds:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Dataset '{d_id}' not found in registered datasets."
             )
-        target = DATA_STORE.registered_datasets[d_id]
-        DATA_STORE.active_dataset_id = d_id
-        DATA_STORE.active_dataset_label = target.get("dataset_label")
-        DATA_STORE.active_analysis_result = target.get("analysis_result")
-        DATA_STORE.active_dataset_updated_at = datetime.now(timezone.utc).isoformat()
-        DATA_STORE.active_dataset_updated_by = user.user_id
-        DATA_STORE._selection_explicitly_cleared = False
-        DATA_STORE._selection_explicitly_set = True
-        DATA_STORE.filter_cache.clear()
-        DATA_STORE._persist_active_registry()
+
+        ds_status = ds.get("status")
+        if ds_status == "draft":
+            if _is_draft_expired(ds.get("expires_at")):
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE,
+                    detail=f"Dataset draft '{d_id}' has expired and cannot be activated."
+                )
+            if user.role != Role.ADMIN and str(ds.get("created_by") or "") != str(user.user_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Analysts cannot activate another user's private draft dataset."
+                )
+        elif ds_status != "published":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Dataset '{d_id}' has invalid status '{ds_status}'."
+            )
+
+        UserActiveDatasetRepository.set_active(user.user_id, d_id)
+        label = ds.get("name") or d_id
         return sanitize_and_verify_payload({
             "status": "success",
-            "message": f"Active dataset switched to '{DATA_STORE.active_dataset_label}'.",
+            "message": f"Active dataset switched to '{label}'.",
             "dataset_id": d_id,
-            "dataset_label": DATA_STORE.active_dataset_label
+            "dataset_label": label
         }, epsilon_cost=0.0, query_id="datasets_activate")
 
     @app.delete("/api/v1/datasets/active", tags=["Datasets (Analyst+)"])
@@ -2793,10 +3595,10 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         user: UserContext = Depends(require_role(Role.ANALYST))
     ):
         """
-        Clears the active dataset across all sessions, restoring the unpopulated empty state.
+        Clears the active dataset for the authenticated user session.
         Accessible exclusively to Institutional Analysts and Administrators (Viewers receive 403).
         """
-        DATA_STORE.clear_active_dataset()
+        UserActiveDatasetRepository.clear_active(user.user_id)
         return sanitize_and_verify_payload({
             "status": "success",
             "message": "Active dataset cleared successfully."

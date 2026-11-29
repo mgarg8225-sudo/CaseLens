@@ -18,6 +18,9 @@ import os
 import json
 import logging
 import threading
+import hashlib
+import math
+from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 
@@ -60,6 +63,7 @@ _local_privacy_budget: Dict[str, Dict[str, float]] = {
 }
 _local_budget_ledger: List[Dict[str, Any]] = []
 _local_privacy_budget_resets: List[Dict[str, Any]] = []
+_local_user_active_datasets: Dict[str, Any] = {}
 
 _duckdb_cache: Dict[str, pd.DataFrame] = {}
 _duckdb_cache_lock = threading.RLock()
@@ -203,7 +207,112 @@ class UserRepository:
 
 
 # ==============================================================================
-# 2. Dataset Repository (Metadata & Lifecycle)
+# 2. Canonical Aggregate Structural Validator
+# ==============================================================================
+
+def is_valid_canonical_aggregates(aggregates: Any) -> bool:
+    """
+    Validates that a dataset aggregate object satisfies the minimum structural,
+    type, and numerical invariants required for safe API consumption and dashboard rendering.
+
+    Guarantees:
+    - Never raises an exception for arbitrary input.
+    - Rejects non-dictionaries and empty dictionaries.
+    - Requires summary_kpis to be a dictionary.
+    - Requires summary_kpis.total_cases to be a positive finite integer or float.
+    - Explicitly rejects booleans, strings, NaN, infinity, zero, and negative values.
+    - Handles extremely large integers without allowing math.isfinite() to raise OverflowError.
+    - Requires funnel_stages to be a nonempty list of dictionaries with stage milestone identifiers.
+    - Requires bottlenecks to be a dictionary.
+    - Validates bottlenecks.transitions when present (must be dict of dicts).
+    - Validates biggest_bottleneck when present (must be a dict or None).
+    - Validates optional fields when present if downstream consumers depend on their types.
+    - Does not require optional analytical enrichments that the application safely defaults.
+    - Does not use a fixed case count such as 500 as a validity condition.
+    """
+    try:
+        if not isinstance(aggregates, dict) or len(aggregates) == 0:
+            return False
+
+        # 1. summary_kpis validation
+        kpis = aggregates.get("summary_kpis")
+        if not isinstance(kpis, dict):
+            return False
+
+        total_cases = kpis.get("total_cases")
+        # Explicitly reject boolean values (in Python, isinstance(True, int) is True)
+        if isinstance(total_cases, bool):
+            return False
+
+        if isinstance(total_cases, int):
+            if total_cases <= 0:
+                return False
+        elif isinstance(total_cases, float):
+            if not math.isfinite(total_cases) or total_cases <= 0:
+                return False
+        else:
+            return False
+
+        # Optional summary_kpis fields validation
+        fir_rate = kpis.get("fir_rate_pct")
+        if fir_rate is not None and (isinstance(fir_rate, bool) or not isinstance(fir_rate, (int, float)) or not math.isfinite(fir_rate)):
+            return False
+
+        verd_rate = kpis.get("verdict_rate_pct")
+        if verd_rate is not None and (isinstance(verd_rate, bool) or not isinstance(verd_rate, (int, float)) or not math.isfinite(verd_rate)):
+            return False
+
+        # 2. funnel_stages validation
+        funnel = aggregates.get("funnel_stages")
+        if not isinstance(funnel, list) or len(funnel) == 0:
+            return False
+
+        for stage in funnel:
+            if not isinstance(stage, dict):
+                return False
+            if not any(k in stage for k in ("stage_id", "stage_name", "stage")):
+                return False
+
+        # 3. bottlenecks validation
+        bottlenecks = aggregates.get("bottlenecks")
+        if not isinstance(bottlenecks, dict):
+            return False
+
+        transitions = bottlenecks.get("transitions")
+        if transitions is not None:
+            if not isinstance(transitions, dict):
+                return False
+            for t_key, t_val in transitions.items():
+                if not isinstance(t_val, dict):
+                    return False
+
+        bb = bottlenecks.get("biggest_bottleneck")
+        if bb is not None and not isinstance(bb, dict):
+            return False
+
+        # 4. Optional analytical fields type-safety validation
+        if "linkage_stats" in aggregates and not isinstance(aggregates["linkage_stats"], dict):
+            return False
+        if "district_leakage" in aggregates and not isinstance(aggregates["district_leakage"], (list, dict)):
+            return False
+        if "district_ranking" in aggregates and not isinstance(aggregates["district_ranking"], list):
+            return False
+        if "journey_metrics" in aggregates and not isinstance(aggregates["journey_metrics"], dict):
+            return False
+        if "privacy_info" in aggregates and not isinstance(aggregates["privacy_info"], dict):
+            return False
+        if "events" in aggregates and not isinstance(aggregates["events"], list):
+            return False
+        if "systemic_leak_points" in aggregates and not isinstance(aggregates["systemic_leak_points"], list):
+            return False
+
+        return True
+    except Exception:
+        return False
+
+
+# ==============================================================================
+# 3. Dataset Repository (Metadata & Lifecycle)
 # ==============================================================================
 
 class DatasetRepository:
@@ -215,9 +324,10 @@ class DatasetRepository:
         name: str,
         created_by: str,
         status: str = "draft",
-        expires_at: Optional[datetime] = None
+        expires_at: Optional[datetime] = None,
+        cur: Optional[Any] = None
     ) -> Dict[str, Any]:
-        """Persists dataset metadata."""
+        """Persists dataset metadata. Supports passing an external cursor for shared transactions."""
         norm_status = str(status).strip().lower()
         if norm_status not in ("draft", "published"):
             raise ValueError(f"Invalid dataset status '{status}'. Must be 'draft' or 'published'.")
@@ -240,33 +350,273 @@ class DatasetRepository:
         if not is_postgres_enabled():
             verify_repository_fallback_allowed()
             with _local_store_lock:
+                if dataset_id in _local_datasets:
+                    existing = _local_datasets[dataset_id]
+                    # Preserve original created_by to match PostgreSQL ON CONFLICT immutability
+                    record["created_by"] = existing["created_by"]
+                    record["created_at"] = existing["created_at"]
                 _local_datasets[dataset_id] = record
                 return dict(record)
 
-        with get_db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO public.datasets (id, name, status, created_by, created_at, published_by, published_at, expires_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    status = EXCLUDED.status,
-                    published_by = COALESCE(EXCLUDED.published_by, public.datasets.published_by),
-                    published_at = COALESCE(EXCLUDED.published_at, public.datasets.published_at),
-                    expires_at = EXCLUDED.expires_at;
-                """,
-                (
-                    dataset_id,
-                    name,
-                    norm_status,
-                    created_by,
-                    now_ts,
-                    created_by if norm_status == "published" else None,
-                    now_ts if norm_status == "published" else None,
-                    expires_at
-                )
-            )
+        sql = """
+        INSERT INTO public.datasets (id, name, status, created_by, created_at, published_by, published_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (id) DO UPDATE SET
+            name = EXCLUDED.name,
+            status = EXCLUDED.status,
+            published_by = COALESCE(EXCLUDED.published_by, public.datasets.published_by),
+            published_at = COALESCE(EXCLUDED.published_at, public.datasets.published_at),
+            expires_at = EXCLUDED.expires_at;
+        """
+        params = (
+            dataset_id,
+            name,
+            norm_status,
+            created_by,
+            now_ts,
+            created_by if norm_status == "published" else None,
+            now_ts if norm_status == "published" else None,
+            expires_at
+        )
+
+        if cur is not None:
+            cur.execute(sql, params)
+            return record
+
+        with get_db_cursor(commit=True) as c:
+            c.execute(sql, params)
         return record
+
+    @staticmethod
+    def create_analyzed_dataset_and_activate(
+        dataset_id: str,
+        name: str,
+        user_id: str,
+        analysis_aggregates: Dict[str, Any],
+        expires_at: Optional[datetime] = None,
+        cur: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """
+        Atomically creates a draft dataset, persists its analysis aggregates,
+        and sets it as the active dataset for the authenticated user within a SINGLE transaction.
+        """
+        now_ts = datetime.now(timezone.utc)
+        if expires_at is None:
+            expires_at = now_ts + timedelta(days=get_draft_retention_days())
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                ds_rec = DatasetRepository.save_dataset(
+                    dataset_id=dataset_id,
+                    name=name,
+                    created_by=user_id,
+                    status="draft",
+                    expires_at=expires_at
+                )
+                an_rec = AnalysisRepository.save_analysis(
+                    dataset_id=dataset_id,
+                    aggregates=analysis_aggregates
+                )
+                act_rec = UserActiveDatasetRepository.set_active(
+                    user_id=user_id,
+                    active_dataset_id=dataset_id
+                )
+                return {
+                    "dataset_id": dataset_id,
+                    "dataset": ds_rec,
+                    "analysis": an_rec,
+                    "active_selection": act_rec.to_dict(),
+                    "status": "success"
+                }
+
+        def _execute(c: Any) -> Dict[str, Any]:
+            ds_rec = DatasetRepository.save_dataset(
+                dataset_id=dataset_id,
+                name=name,
+                created_by=user_id,
+                status="draft",
+                expires_at=expires_at,
+                cur=c
+            )
+            an_rec = AnalysisRepository.save_analysis(
+                dataset_id=dataset_id,
+                aggregates=analysis_aggregates,
+                cur=c
+            )
+            act_rec = UserActiveDatasetRepository.set_active(
+                user_id=user_id,
+                active_dataset_id=dataset_id,
+                cur=c
+            )
+            return {
+                "dataset_id": dataset_id,
+                "dataset": ds_rec,
+                "analysis": an_rec,
+                "active_selection": act_rec.to_dict(),
+                "status": "success"
+            }
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as shared_cur:
+            return _execute(shared_cur)
+
+    @staticmethod
+    def initialize_canonical_sample_if_absent(
+        name: str = "Benchmark Sample Dataset",
+        aggregates: Optional[Dict[str, Any]] = None,
+        cur: Optional[Any] = None,
+        get_cursor_fn: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """
+        Atomically initializes the canonical sample dataset metadata and analysis if absent or malformed,
+        guaranteeing that existing valid analysis is never overwritten by concurrent workers.
+        """
+        now_ts = datetime.now(timezone.utc)
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                now_iso = now_ts.isoformat()
+                if "sample" not in _local_datasets:
+                    _local_datasets["sample"] = {
+                        "id": "sample",
+                        "name": name,
+                        "status": "published",
+                        "created_by": "system",
+                        "created_at": now_iso,
+                        "published_by": "system",
+                        "published_at": now_iso,
+                        "expires_at": None
+                    }
+                existing_an = _local_analyses.get("sample")
+                has_valid_an = (
+                    existing_an is not None
+                    and is_valid_canonical_aggregates(existing_an.get("aggregates"))
+                )
+                if not has_valid_an and aggregates is not None and is_valid_canonical_aggregates(aggregates):
+                    _local_analyses["sample"] = {
+                        "dataset_id": "sample",
+                        "linked_pairs": None,
+                        "timelines": None,
+                        "aggregates": aggregates,
+                        "created_at": now_iso
+                    }
+                return {
+                    "dataset": dict(_local_datasets["sample"]),
+                    "analysis": dict(_local_analyses.get("sample") or {})
+                }
+
+        def _execute(c: Any) -> Dict[str, Any]:
+            # 1. Dataset insert if absent (preserves existing metadata)
+            sql_ds = """
+            INSERT INTO public.datasets (id, name, status, created_by, created_at, published_by, published_at, expires_at)
+            VALUES ('sample', %s, 'published', 'system', %s, 'system', %s, NULL)
+            ON CONFLICT (id) DO NOTHING;
+            """
+            c.execute(sql_ds, (name, now_ts, now_ts))
+
+            # 2. Ensure analysis row exists safely with ON CONFLICT DO NOTHING
+            # to protect against concurrent workers when row does not exist yet.
+            if aggregates is not None and is_valid_canonical_aggregates(aggregates):
+                sql_insert_an = """
+                INSERT INTO public.analysis_results (dataset_id, linked_pairs, timelines, aggregates, created_at)
+                VALUES ('sample', NULL, NULL, %s, %s)
+                ON CONFLICT (dataset_id) DO NOTHING;
+                """
+                c.execute(sql_insert_an, (json.dumps(aggregates), now_ts))
+
+            # 3. Row-level lock on analysis row using SELECT ... FOR UPDATE
+            c.execute(
+                """
+                SELECT dataset_id, aggregates
+                FROM public.analysis_results
+                WHERE dataset_id = 'sample'
+                FOR UPDATE;
+                """
+            )
+            an_row = c.fetchone()
+
+            if an_row is not None:
+                raw_aggr = an_row["aggregates"]
+                if isinstance(raw_aggr, str):
+                    try:
+                        decoded_aggr = json.loads(raw_aggr)
+                    except Exception:
+                        decoded_aggr = None
+                elif isinstance(raw_aggr, dict):
+                    decoded_aggr = raw_aggr
+                else:
+                    decoded_aggr = None
+
+                # If existing aggregates are invalid and valid replacement is available, repair under lock
+                if not is_valid_canonical_aggregates(decoded_aggr) and aggregates is not None and is_valid_canonical_aggregates(aggregates):
+                    c.execute(
+                        """
+                        UPDATE public.analysis_results
+                        SET aggregates = %s, created_at = %s
+                        WHERE dataset_id = 'sample';
+                        """,
+                        (json.dumps(aggregates), now_ts)
+                    )
+
+            # 4. Read back authoritative records within transaction
+            c.execute(
+                """
+                SELECT id, name, status, created_by, created_at, published_by, published_at, expires_at
+                FROM public.datasets
+                WHERE id = 'sample';
+                """
+            )
+            ds_row = c.fetchone()
+
+            c.execute(
+                """
+                SELECT dataset_id, linked_pairs, timelines, aggregates, created_at
+                FROM public.analysis_results
+                WHERE dataset_id = 'sample';
+                """
+            )
+            an_row = c.fetchone()
+
+            final_aggr = None
+            if an_row and an_row["aggregates"]:
+                raw_final = an_row["aggregates"]
+                if isinstance(raw_final, dict):
+                    final_aggr = raw_final
+                elif isinstance(raw_final, str):
+                    try:
+                        final_aggr = json.loads(raw_final)
+                    except Exception:
+                        final_aggr = None
+
+            return {
+                "dataset": {
+                    "id": ds_row["id"],
+                    "name": ds_row["name"],
+                    "status": ds_row["status"],
+                    "created_by": ds_row["created_by"],
+                    "created_at": ds_row["created_at"].isoformat() if hasattr(ds_row["created_at"], "isoformat") else str(ds_row["created_at"]),
+                    "published_by": ds_row["published_by"],
+                    "published_at": ds_row["published_at"].isoformat() if ds_row.get("published_at") and hasattr(ds_row["published_at"], "isoformat") else (str(ds_row["published_at"]) if ds_row.get("published_at") else None),
+                    "expires_at": ds_row["expires_at"].isoformat() if ds_row.get("expires_at") and hasattr(ds_row["expires_at"], "isoformat") else (str(ds_row["expires_at"]) if ds_row.get("expires_at") else None)
+                } if ds_row else None,
+                "analysis": {
+                    "dataset_id": an_row["dataset_id"],
+                    "linked_pairs": an_row["linked_pairs"],
+                    "timelines": an_row["timelines"],
+                    "aggregates": final_aggr,
+                    "created_at": an_row["created_at"].isoformat() if hasattr(an_row["created_at"], "isoformat") else str(an_row["created_at"])
+                } if an_row else None
+            }
+
+        if cur is not None:
+            return _execute(cur)
+
+        cursor_provider = get_cursor_fn or get_db_cursor
+        with cursor_provider(commit=True) as shared_cur:
+            return _execute(shared_cur)
 
     @staticmethod
     def get_dataset(dataset_id: str) -> Optional[Dict[str, Any]]:
@@ -346,7 +696,12 @@ class DatasetRepository:
             ]
 
     @staticmethod
-    def publish_dataset(dataset_id: str, published_by: str) -> bool:
+    def publish_dataset(
+        dataset_id: str,
+        published_by: str,
+        cur: Optional[Any] = None,
+        get_cursor_fn: Optional[Any] = None
+    ) -> bool:
         """Publishes a draft dataset, clearing expiration."""
         now_ts = datetime.now(timezone.utc)
         if not is_postgres_enabled():
@@ -360,19 +715,72 @@ class DatasetRepository:
                     return True
                 return False
 
-        with get_db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                UPDATE public.datasets
-                SET status = 'published',
-                    published_by = %s,
-                    published_at = %s,
-                    expires_at = NULL
-                WHERE id = %s;
-                """,
-                (published_by, now_ts, dataset_id)
-            )
+        sql = """
+        UPDATE public.datasets
+        SET status = 'published',
+            published_by = %s,
+            published_at = %s,
+            expires_at = NULL
+        WHERE id = %s;
+        """
+        params = (published_by, now_ts, dataset_id)
+
+        if cur is not None:
+            cur.execute(sql, params)
             return cur.rowcount > 0
+
+        cursor_provider = get_cursor_fn or get_db_cursor
+        with cursor_provider(commit=True) as c:
+            c.execute(sql, params)
+            return c.rowcount > 0
+
+    @staticmethod
+    def unpublish_dataset(
+        dataset_id: str,
+        retention_days: Optional[int] = None,
+        cur: Optional[Any] = None,
+        get_cursor_fn: Optional[Any] = None
+    ) -> bool:
+        """
+        Revokes publication of an analyzed dataset:
+        - Reverts status to 'draft'
+        - Clears publication metadata (published_by = None, published_at = None)
+        - Restores valid draft expiration timestamp using configured retention period
+        """
+        now_ts = datetime.now(timezone.utc)
+        days = retention_days if (retention_days is not None and retention_days > 0) else get_draft_retention_days()
+        expires_at_dt = now_ts + timedelta(days=days)
+        expires_at_iso = expires_at_dt.isoformat()
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                if dataset_id in _local_datasets:
+                    _local_datasets[dataset_id]["status"] = "draft"
+                    _local_datasets[dataset_id]["published_by"] = None
+                    _local_datasets[dataset_id]["published_at"] = None
+                    _local_datasets[dataset_id]["expires_at"] = expires_at_iso
+                    return True
+                return False
+
+        sql = """
+        UPDATE public.datasets
+        SET status = 'draft',
+            published_by = NULL,
+            published_at = NULL,
+            expires_at = %s
+        WHERE id = %s;
+        """
+        params = (expires_at_dt, dataset_id)
+
+        if cur is not None:
+            cur.execute(sql, params)
+            return cur.rowcount > 0
+
+        cursor_provider = get_cursor_fn or get_db_cursor
+        with cursor_provider(commit=True) as c:
+            c.execute(sql, params)
+            return c.rowcount > 0
 
     @staticmethod
     def delete_dataset(dataset_id: str) -> bool:
@@ -384,6 +792,16 @@ class DatasetRepository:
                 _local_datasets.pop(dataset_id, None)
                 _local_cases.pop(dataset_id, None)
                 _local_analyses.pop(dataset_id, None)
+                now_ts = datetime.now(timezone.utc)
+                for uid, act in list(_local_user_active_datasets.items()):
+                    if getattr(act, "active_dataset_id", None) == dataset_id:
+                        _local_user_active_datasets[uid] = UserActiveDatasetRecord(
+                            user_id=uid,
+                            active_dataset_id=None,
+                            is_sample=False,
+                            explicitly_cleared=False,
+                            updated_at=now_ts
+                        )
                 return True
 
         with get_db_cursor(commit=True) as cur:
@@ -585,9 +1003,10 @@ class AnalysisRepository:
         dataset_id: str,
         linked_pairs: Optional[Any] = None,
         timelines: Optional[Any] = None,
-        aggregates: Optional[Any] = None
+        aggregates: Optional[Any] = None,
+        cur: Optional[Any] = None
     ) -> Dict[str, Any]:
-        """Persists analysis results JSONB for a dataset."""
+        """Persists analysis results JSONB for a dataset. Supports passing an external cursor for shared transactions."""
         now_ts = datetime.now(timezone.utc)
         record = {
             "dataset_id": dataset_id,
@@ -603,25 +1022,29 @@ class AnalysisRepository:
                 _local_analyses[dataset_id] = record
                 return dict(record)
 
-        with get_db_cursor(commit=True) as cur:
-            cur.execute(
-                """
-                INSERT INTO public.analysis_results (dataset_id, linked_pairs, timelines, aggregates, created_at)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (dataset_id) DO UPDATE SET
-                    linked_pairs = EXCLUDED.linked_pairs,
-                    timelines = EXCLUDED.timelines,
-                    aggregates = EXCLUDED.aggregates,
-                    created_at = EXCLUDED.created_at;
-                """,
-                (
-                    dataset_id,
-                    json.dumps(linked_pairs) if linked_pairs is not None else None,
-                    json.dumps(timelines) if timelines is not None else None,
-                    json.dumps(aggregates) if aggregates is not None else None,
-                    now_ts
-                )
-            )
+        sql = """
+        INSERT INTO public.analysis_results (dataset_id, linked_pairs, timelines, aggregates, created_at)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (dataset_id) DO UPDATE SET
+            linked_pairs = EXCLUDED.linked_pairs,
+            timelines = EXCLUDED.timelines,
+            aggregates = EXCLUDED.aggregates,
+            created_at = EXCLUDED.created_at;
+        """
+        params = (
+            dataset_id,
+            json.dumps(linked_pairs) if linked_pairs is not None else None,
+            json.dumps(timelines) if timelines is not None else None,
+            json.dumps(aggregates) if aggregates is not None else None,
+            now_ts
+        )
+
+        if cur is not None:
+            cur.execute(sql, params)
+            return record
+
+        with get_db_cursor(commit=True) as c:
+            c.execute(sql, params)
         return record
 
     @staticmethod
@@ -1559,3 +1982,356 @@ class DuckDBBridge:
                 _duckdb_cache.pop(dataset_id, None)
             else:
                 _duckdb_cache.clear()
+
+
+# ==============================================================================
+# 8. User Active Dataset Repository & Version Fingerprinting
+# ==============================================================================
+
+@dataclass
+class UserActiveDatasetRecord:
+    """Represents an authenticated user's active dataset state."""
+    user_id: str
+    active_dataset_id: Optional[str]
+    is_sample: bool
+    explicitly_cleared: bool
+    updated_at: Any
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "user_id": self.user_id,
+            "active_dataset_id": self.active_dataset_id,
+            "is_sample": self.is_sample,
+            "explicitly_cleared": self.explicitly_cleared,
+            "updated_at": self.updated_at.isoformat() if hasattr(self.updated_at, "isoformat") else str(self.updated_at)
+        }
+
+
+def validate_user_active_state(
+    user_id: str,
+    active_dataset_id: Optional[str],
+    is_sample: bool,
+    explicitly_cleared: bool
+) -> None:
+    """
+    Validates state consistency per PostgreSQL constraint chk_user_active_state_consistency:
+    1. (explicitly_cleared = TRUE AND active_dataset_id IS NULL AND is_sample = FALSE) OR
+    2. (explicitly_cleared = FALSE AND active_dataset_id IS NULL AND is_sample = TRUE) OR
+    3. (explicitly_cleared = FALSE AND active_dataset_id IS NOT NULL AND is_sample = FALSE) OR
+    4. (explicitly_cleared = FALSE AND active_dataset_id IS NULL AND is_sample = FALSE)
+    """
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("user_id must be a non-empty string.")
+
+    norm_ds_id = active_dataset_id.strip() if isinstance(active_dataset_id, str) and active_dataset_id.strip() else None
+
+    # Branch 1: explicitly cleared
+    b1 = (explicitly_cleared is True and norm_ds_id is None and is_sample is False)
+    # Branch 2: sample selection
+    b2 = (explicitly_cleared is False and norm_ds_id is None and is_sample is True)
+    # Branch 3: active custom dataset
+    b3 = (explicitly_cleared is False and norm_ds_id is not None and is_sample is False)
+    # Branch 4: default unselected initial state
+    b4 = (explicitly_cleared is False and norm_ds_id is None and is_sample is False)
+
+    if not (b1 or b2 or b3 or b4):
+        raise ValueError(
+            f"Invalid user active dataset state: explicitly_cleared={explicitly_cleared}, "
+            f"active_dataset_id={active_dataset_id}, is_sample={is_sample}. "
+            "Violates chk_user_active_state_consistency."
+        )
+
+
+def compute_dataset_version_fingerprint(
+    dataset_meta: Dict[str, Any],
+    analysis_meta: Optional[Dict[str, Any]] = None
+) -> str:
+    """
+    Computes a deterministic 16-character hex fingerprint of the dataset and analysis state.
+
+    Included metadata:
+    - Dataset ID: Identifies the specific dataset.
+    - Dataset status: ('draft' vs 'published') ensures publication state transitions invalidate cache.
+    - Dataset creation timestamp: Base creation identity.
+    - Dataset publication timestamp: Ensures publishing/unpublishing invalidates cache.
+    - Analysis creation timestamp: Ensures re-analysis or metric recomputations invalidate cache.
+
+    Excluded metadata:
+    - Dataset name / label: Display names do not affect mathematical or aggregate calculations.
+    - Expiration metadata (expires_at): Retention periods do not alter analytical results.
+    """
+    def _normalize_ts(val: Any) -> Optional[str]:
+        if val is None:
+            return None
+        s = val.isoformat() if hasattr(val, "isoformat") else str(val).strip()
+        return s if s else None
+
+    ds_id = str(dataset_meta.get("id") or dataset_meta.get("dataset_id") or "").strip()
+    status = str(dataset_meta.get("status") or "").strip().lower()
+    created_at = _normalize_ts(dataset_meta.get("created_at"))
+    published_at = _normalize_ts(dataset_meta.get("published_at"))
+
+    an_created_at = None
+    if analysis_meta:
+        an_created_at = _normalize_ts(analysis_meta.get("created_at"))
+
+    canonical_data = {
+        "analysis_created_at": an_created_at,
+        "created_at": created_at,
+        "dataset_id": ds_id,
+        "published_at": published_at,
+        "status": status,
+    }
+    canonical_repr = json.dumps(canonical_data, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    return hashlib.sha256(canonical_repr.encode("utf-8")).hexdigest()[:16]
+
+
+class UserActiveDatasetRepository:
+    """
+    Manages per-user active dataset selection backed by public.user_active_datasets.
+    Enforces per-user state isolation, state consistency constraints, and transactional safety.
+    """
+
+    @staticmethod
+    def get_active(user_id: str, cur: Optional[Any] = None) -> Optional[UserActiveDatasetRecord]:
+        """Retrieves active dataset state for a given user_id."""
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string.")
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                rec = _local_user_active_datasets.get(user_id)
+                return rec
+
+        def _execute(c: Any) -> Optional[UserActiveDatasetRecord]:
+            c.execute(
+                """
+                SELECT user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at
+                FROM public.user_active_datasets
+                WHERE user_id = %s;
+                """,
+                (user_id,)
+            )
+            row = c.fetchone()
+            if not row:
+                return None
+            return UserActiveDatasetRecord(
+                user_id=row["user_id"],
+                active_dataset_id=row["active_dataset_id"],
+                is_sample=bool(row["is_sample"]),
+                explicitly_cleared=bool(row["explicitly_cleared"]),
+                updated_at=row["updated_at"]
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=False) as c:
+            return _execute(c)
+
+    @staticmethod
+    def set_active(
+        user_id: str,
+        active_dataset_id: str,
+        cur: Optional[Any] = None
+    ) -> UserActiveDatasetRecord:
+        """Sets a specific registered dataset as the active dataset for the user."""
+        validate_user_active_state(user_id, active_dataset_id, is_sample=False, explicitly_cleared=False)
+        now_ts = datetime.now(timezone.utc)
+        record = UserActiveDatasetRecord(
+            user_id=user_id,
+            active_dataset_id=active_dataset_id,
+            is_sample=False,
+            explicitly_cleared=False,
+            updated_at=now_ts
+        )
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                if active_dataset_id not in _local_datasets:
+                    raise ValueError(f"Dataset '{active_dataset_id}' does not exist.")
+                _local_user_active_datasets[user_id] = record
+                return record
+
+        sql = """
+        INSERT INTO public.user_active_datasets (
+            user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at
+        )
+        VALUES (%s, %s, FALSE, FALSE, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            active_dataset_id = EXCLUDED.active_dataset_id,
+            is_sample = FALSE,
+            explicitly_cleared = FALSE,
+            updated_at = EXCLUDED.updated_at
+        RETURNING user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at;
+        """
+        params = (user_id, active_dataset_id, now_ts)
+
+        def _execute(c: Any) -> UserActiveDatasetRecord:
+            c.execute(sql, params)
+            row = c.fetchone()
+            return UserActiveDatasetRecord(
+                user_id=row["user_id"],
+                active_dataset_id=row["active_dataset_id"],
+                is_sample=bool(row["is_sample"]),
+                explicitly_cleared=bool(row["explicitly_cleared"]),
+                updated_at=row["updated_at"]
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def set_sample(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
+        """Sets the benchmark sample dataset as active for the user."""
+        validate_user_active_state(user_id, active_dataset_id=None, is_sample=True, explicitly_cleared=False)
+        now_ts = datetime.now(timezone.utc)
+        record = UserActiveDatasetRecord(
+            user_id=user_id,
+            active_dataset_id=None,
+            is_sample=True,
+            explicitly_cleared=False,
+            updated_at=now_ts
+        )
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                _local_user_active_datasets[user_id] = record
+                return record
+
+        sql = """
+        INSERT INTO public.user_active_datasets (
+            user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at
+        )
+        VALUES (%s, NULL, TRUE, FALSE, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            active_dataset_id = NULL,
+            is_sample = TRUE,
+            explicitly_cleared = FALSE,
+            updated_at = EXCLUDED.updated_at
+        RETURNING user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at;
+        """
+        params = (user_id, now_ts)
+
+        def _execute(c: Any) -> UserActiveDatasetRecord:
+            c.execute(sql, params)
+            row = c.fetchone()
+            return UserActiveDatasetRecord(
+                user_id=row["user_id"],
+                active_dataset_id=row["active_dataset_id"],
+                is_sample=bool(row["is_sample"]),
+                explicitly_cleared=bool(row["explicitly_cleared"]),
+                updated_at=row["updated_at"]
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def clear_active(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
+        """Explicitly clears the active dataset selection for the user."""
+        validate_user_active_state(user_id, active_dataset_id=None, is_sample=False, explicitly_cleared=True)
+        now_ts = datetime.now(timezone.utc)
+        record = UserActiveDatasetRecord(
+            user_id=user_id,
+            active_dataset_id=None,
+            is_sample=False,
+            explicitly_cleared=True,
+            updated_at=now_ts
+        )
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                _local_user_active_datasets[user_id] = record
+                return record
+
+        sql = """
+        INSERT INTO public.user_active_datasets (
+            user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at
+        )
+        VALUES (%s, NULL, FALSE, TRUE, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            active_dataset_id = NULL,
+            is_sample = FALSE,
+            explicitly_cleared = TRUE,
+            updated_at = EXCLUDED.updated_at
+        RETURNING user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at;
+        """
+        params = (user_id, now_ts)
+
+        def _execute(c: Any) -> UserActiveDatasetRecord:
+            c.execute(sql, params)
+            row = c.fetchone()
+            return UserActiveDatasetRecord(
+                user_id=row["user_id"],
+                active_dataset_id=row["active_dataset_id"],
+                is_sample=bool(row["is_sample"]),
+                explicitly_cleared=bool(row["explicitly_cleared"]),
+                updated_at=row["updated_at"]
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def reset_to_initial(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
+        """Resets the user's active state to the unselected initial state (Branch 4)."""
+        validate_user_active_state(user_id, active_dataset_id=None, is_sample=False, explicitly_cleared=False)
+        now_ts = datetime.now(timezone.utc)
+        record = UserActiveDatasetRecord(
+            user_id=user_id,
+            active_dataset_id=None,
+            is_sample=False,
+            explicitly_cleared=False,
+            updated_at=now_ts
+        )
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                _local_user_active_datasets[user_id] = record
+                return record
+
+        sql = """
+        INSERT INTO public.user_active_datasets (
+            user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at
+        )
+        VALUES (%s, NULL, FALSE, FALSE, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            active_dataset_id = NULL,
+            is_sample = FALSE,
+            explicitly_cleared = FALSE,
+            updated_at = EXCLUDED.updated_at
+        RETURNING user_id, active_dataset_id, is_sample, explicitly_cleared, updated_at;
+        """
+        params = (user_id, now_ts)
+
+        def _execute(c: Any) -> UserActiveDatasetRecord:
+            c.execute(sql, params)
+            row = c.fetchone()
+            return UserActiveDatasetRecord(
+                user_id=row["user_id"],
+                active_dataset_id=row["active_dataset_id"],
+                is_sample=bool(row["is_sample"]),
+                explicitly_cleared=bool(row["explicitly_cleared"]),
+                updated_at=row["updated_at"]
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
