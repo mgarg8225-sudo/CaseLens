@@ -6,6 +6,7 @@ on:
     branches:
       - feature/backend
     paths:
+      - 'app/**'
       - 'src/**'
       - 'tests/**'
       - 'requirements*.txt'
@@ -52,3 +53,11 @@ jobs:
             tests/test_user_active_repo_unit.py \
             -v \
             --timeout=30
+
+      - name: Run Dashboard Tests
+        env:
+          APP_ENV: test
+          ALLOW_IN_MEMORY_FALLBACK: '1'
+        run: |
+          unset DATABASE_URL
+          python -m pytest tests/test_dashboard.py -v --timeout=30
