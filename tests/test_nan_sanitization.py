@@ -17,6 +17,7 @@ from starlette.testclient import TestClient
 
 from src.utils import clean_nan, SafeJSONResponse
 from src.api import create_app, DATA_STORE
+from src.auth import create_access_token
 
 
 # ==============================================================================
@@ -126,10 +127,15 @@ def test_safe_json_response_render():
 @pytest.fixture(scope="module")
 def api_test_client():
     """Creates TestClient with initialized test database."""
-    app = create_app(data_dir="data")
-    DATA_STORE.budget_tracker.reset()
-    with TestClient(app) as client:
-        yield client
+    mp = pytest.MonkeyPatch()
+    mp.setenv("JWT_SECRET_KEY", "nan-sanitization-test-jwt-secret-key-32b!!")
+    try:
+        app = create_app(data_dir="data")
+        DATA_STORE.budget_tracker.reset()
+        with TestClient(app) as client:
+            yield client
+    finally:
+        mp.undo()
 
 
 def test_analyze_sample_returns_200_valid_json(api_test_client):
@@ -138,7 +144,8 @@ def test_analyze_sample_returns_200_valid_json(api_test_client):
     POST /api/v1/analyze/sample?limit=500 returned HTTP 500 due to NaN in legal_sections.
     Verifies that limit=500 now returns HTTP 200 with valid, parseable JSON containing no NaNs.
     """
-    headers = {"X-API-Key": "analyst-key-leaky-2026"}
+    token = create_access_token(user_id="jwt_analyst_nan", username="analyst_nan", role="analyst")
+    headers = {"Authorization": f"Bearer {token}"}
     response = api_test_client.post("/api/v1/analyze/sample?limit=500", headers=headers)
 
     assert response.status_code == 200, f"Expected 200 OK, got {response.status_code}: {response.text}"
@@ -162,6 +169,7 @@ def test_analyze_sample_returns_200_valid_json(api_test_client):
 
 def test_analyze_sample_viewer_forbidden(api_test_client):
     """Verifies that role enforcement remains intact (Viewer receives HTTP 403)."""
-    headers = {"X-API-Key": "viewer-key-leaky-2026"}
+    token = create_access_token(user_id="jwt_viewer_nan", username="viewer_nan", role="viewer")
+    headers = {"Authorization": f"Bearer {token}"}
     response = api_test_client.post("/api/v1/analyze/sample?limit=500", headers=headers)
     assert response.status_code == 403

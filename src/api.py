@@ -882,14 +882,14 @@ def get_current_user(
         token = x_api_key.strip()
     elif authorization and isinstance(authorization, str) and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
-        # Decode and validate signed JWT if present
+        # Decode, validate signature, and verify live account status if JWT is present
         if token.count(".") == 2:
-            from src.auth import decode_access_token
-            payload = decode_access_token(token)
-            role_val = payload.get("role", "viewer")
+            from src.auth import authenticate_jwt_token
+            acct = authenticate_jwt_token(token)
+            role_val = acct.get("role", "viewer")
             role_enum = Role.ADMIN if role_val == "admin" else (Role.ANALYST if role_val in ["analyst", "linkage_reviewer"] else Role.VIEWER)
             return UserContext(
-                user_id=payload.get("user_id", payload.get("sub", "unknown")),
+                user_id=acct["user_id"],
                 role=role_enum,
                 auth_method="jwt"
             )
@@ -931,6 +931,28 @@ def require_role(minimum_role: Role):
             )
         return user
     return _role_checker
+
+
+def require_jwt_role(minimum_role: Role):
+    """
+    Factory creating dependency enforcing minimum_role AND individual JWT authentication.
+    Reuses require_role for request.state setup and role hierarchy validation while
+    rejecting shared API keys and test role headers on stateful operations.
+    """
+    _base_checker = require_role(minimum_role)
+
+    def _jwt_role_checker(
+        request: Request,
+        user: UserContext = Depends(_base_checker)
+    ) -> UserContext:
+        if user.auth_method != "jwt":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Individual JWT authentication is required for this operation."
+            )
+        return user
+
+    return _jwt_role_checker
 
 
 ALLOWED_POLICY_KEYS = {
@@ -1260,9 +1282,13 @@ async def lifespan(app: FastAPI):
 
     # Step 1: Database schema initialization (must succeed before user provisioning)
     try:
-        from src.auth import get_db, init_auth_db
-        conn = get_db()
-        init_auth_db(conn)
+        if is_postgres_enabled():
+            from src.repository import AuthUserRepository
+            AuthUserRepository.list_users(limit=1, offset=0)
+        else:
+            from src.auth import get_db, init_auth_db
+            conn = get_db()
+            init_auth_db(conn)
     except Exception as e:
         logger.critical("Database initialization failed: %s", str(e))
         raise RuntimeError(f"Database schema initialization failed on startup: {e}") from e
@@ -1464,40 +1490,78 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
             elif os.environ.get("CASELENS_TEST_AUTH") == "1" and request.headers.get("X-User-Role"):
                 role_header = request.headers.get("X-User-Role", "unauthenticated")
 
+        def _resolve_audit_identity() -> Tuple[Optional[str], str]:
+            """Safely read verified user_id and normalized role from request.state after call_next."""
+            resolved_user_id: Optional[str] = None
+            resolved_role: str = role_header
+            try:
+                req_user = getattr(request.state, "user", None)
+                if req_user is not None:
+                    uid = getattr(req_user, "user_id", None)
+                    if isinstance(uid, str) and uid:
+                        resolved_user_id = uid
+                    urole = getattr(req_user, "role", None)
+                    if urole is not None:
+                        resolved_role = urole.value if hasattr(urole, "value") else str(urole)
+                state_uid = getattr(request.state, "user_id", None)
+                if resolved_user_id is None and isinstance(state_uid, str) and state_uid:
+                    resolved_user_id = state_uid
+                state_role = getattr(request.state, "user_role", None)
+                if isinstance(state_role, str) and state_role:
+                    resolved_role = state_role
+            except Exception:
+                pass
+            if isinstance(resolved_role, str):
+                norm_role = resolved_role.lower().strip()
+                if norm_role == "linkage_reviewer":
+                    resolved_role = Role.ANALYST.value
+                elif norm_role:
+                    resolved_role = norm_role
+                else:
+                    resolved_role = "unauthenticated"
+            else:
+                resolved_role = "unauthenticated"
+            return resolved_user_id, resolved_role
+
+        def _safe_log_audit(status_code: int, error_message: Optional[str] = None) -> None:
+            """Best-effort middleware audit logging isolated from response and exception flow."""
+            latency_ms = (time.perf_counter() - start_time) * 1000.0
+            try:
+                resolved_user_id, resolved_role = _resolve_audit_identity()
+                method = getattr(request, "method", None) or "GET"
+                req_url = getattr(request, "url", None)
+                endpoint = req_url.path if req_url is not None else "/"
+                if error_message is not None:
+                    eps_spent = 0.0
+                    audit_details: Dict[str, Any] = {"error": error_message}
+                else:
+                    eps_spent = getattr(request.state, "epsilon_spent", 0.0)
+                    audit_details = getattr(request.state, "audit_details", {})
+                DATA_STORE.audit_logger.log_event(
+                    request_id=req_id,
+                    role=resolved_role,
+                    method=method,
+                    endpoint=endpoint,
+                    status_code=status_code,
+                    client_ip=client_ip,
+                    epsilon_spent=eps_spent,
+                    zero_pii_verified=True,
+                    latency_ms=latency_ms,
+                    details=audit_details,
+                    user_id=resolved_user_id,
+                )
+            except Exception as audit_exc:
+                logger.warning(f"Middleware audit logging failed for {req_id}: {audit_exc}")
+
         try:
             response = await call_next(request)
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-            # Log standard completion
-            DATA_STORE.audit_logger.log_event(
-                request_id=req_id,
-                role=role_header,
-                method=request.method,
-                endpoint=request.url.path,
-                status_code=response.status_code,
-                client_ip=client_ip,
-                epsilon_spent=getattr(request.state, "epsilon_spent", 0.0),
-                zero_pii_verified=True,
-                latency_ms=latency_ms,
-                details=getattr(request.state, "audit_details", {})
-            )
-            return response
         except Exception as exc:
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
             status_code = getattr(exc, "status_code", 500)
-            DATA_STORE.audit_logger.log_event(
-                request_id=req_id,
-                role=role_header,
-                method=request.method,
-                endpoint=request.url.path,
-                status_code=status_code,
-                client_ip=client_ip,
-                epsilon_spent=0.0,
-                zero_pii_verified=True,
-                latency_ms=latency_ms,
-                details={"error": str(exc)}
-            )
-            raise exc
+            _safe_log_audit(status_code=status_code, error_message=str(exc))
+            raise
+
+        _safe_log_audit(status_code=response.status_code)
+        return response
 
     # ==========================================================================
     # 8. Endpoints: Public & Health
@@ -2348,7 +2412,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     @app.post("/api/v1/privacy/settings", tags=["Admin Controls"])
     def update_privacy_settings(
         request_body: UpdatePrivacySettingsRequest,
-        user: UserContext = Depends(require_role(Role.ADMIN))
+        user: UserContext = Depends(require_jwt_role(Role.ADMIN))
     ):
         """
         Reconfigures differential privacy noise levels and k-anonymity suppression thresholds.
@@ -2389,13 +2453,14 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
 
     @app.post("/api/v1/privacy/budget/reset", tags=["Admin Controls"])
     def reset_privacy_budget(
+        request: Request,
         request_body: Optional[ResetBudgetRequest] = None,
-        user: UserContext = Depends(require_role(Role.ADMIN))
+        user: UserContext = Depends(require_jwt_role(Role.ADMIN))
     ):
         """
         Reconfigures or resets the Differential Privacy budget under administrative authority.
-        Logs the administrative action into the audit ledger.
-        Accessible exclusively to Administrators.
+        Logs the administrative action into persistent and API audit ledgers.
+        Accessible exclusively to Administrators with individual JWT authentication.
         """
         req_eps = request_body.total_epsilon if request_body else None
         req_delta = request_body.total_delta if request_body else 1e-4
@@ -2415,17 +2480,39 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
                 total_epsilon=new_eps,
                 total_delta=req_delta
             )
-        DATA_STORE.audit_logger.log_event(
-            actor=user.user_id,
-            role=user.role.value,
-            action="PRIVACY_BUDGET_RESET",
-            details={
-                "new_total_epsilon": new_eps,
-                "new_total_delta": req_delta,
-                "reason": reason
-            }
-        )
+
+        # Clear cached aggregates immediately once the durable budget reset succeeds.
         DATA_STORE.filter_cache.clear()
+
+        # Primary durable audit history (privacy_budget_resets & public.audit_log) is committed
+        # atomically by budget_tracker.reset() above; secondary JSON file audit logging is best-effort
+        # so an I/O error cannot misreport failure after the DB reset has already committed.
+        req_id = getattr(getattr(request, "state", None), "request_id", None) or f"reset_{uuid.uuid4().hex[:8]}"
+        client_ip = request.client.host if (request is not None and getattr(request, "client", None)) else "127.0.0.1"
+        endpoint_path = request.url.path if (request is not None and getattr(request, "url", None)) else "/api/v1/privacy/budget/reset"
+        http_method = getattr(request, "method", None) or "POST"
+        try:
+            DATA_STORE.audit_logger.log_event(
+                request_id=req_id,
+                role=user.role.value,
+                method=http_method,
+                endpoint=endpoint_path,
+                status_code=200,
+                client_ip=client_ip,
+                epsilon_spent=0.0,
+                zero_pii_verified=True,
+                event_type="PRIVACY_BUDGET_RESET",
+                user_id=user.user_id,
+                page=endpoint_path,
+                details={
+                    "new_total_epsilon": new_eps,
+                    "new_total_delta": req_delta,
+                    "reason": reason
+                }
+            )
+        except Exception as audit_exc:
+            logger.warning(f"Best-effort ApiAuditLogger failure after privacy budget reset: {audit_exc}")
+
         payload = {
             "message": "Privacy budget successfully reset by Administrator.",
             "new_total_epsilon": new_eps,
@@ -2462,7 +2549,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
 
     @app.post("/api/v1/policy-context/refresh", tags=["Admin Controls"])
     def refresh_policy_context(
-        user: UserContext = Depends(require_role(Role.ADMIN))
+        user: UserContext = Depends(require_jwt_role(Role.ADMIN))
     ):
         """
         Triggers an external policy context refresh via TinyFish Search and Web Agent APIs.
@@ -2622,7 +2709,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     def analyze_sample_data(
         request: Request,
         limit: int = Query(default=500, ge=10, le=2000),
-        user: UserContext = Depends(require_role(Role.ANALYST))
+        user: UserContext = Depends(require_jwt_role(Role.ANALYST))
     ):
         """
         Runs the complete record linkage, journey reconstruction, and bottleneck analytics
@@ -2682,7 +2769,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         forensic_lab: UploadFile = File(...),
         prosecutor: UploadFile = File(...),
         court: UploadFile = File(...),
-        user: UserContext = Depends(require_role(Role.ANALYST))
+        user: UserContext = Depends(require_jwt_role(Role.ANALYST))
     ):
         """
         Accepts 5 agency CSV files, validates required columns, size limits, and row limits,
@@ -2777,7 +2864,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     def analyze_single_case(
         request: Request,
         case_data: SingleCaseAnalysisRequest,
-        user: UserContext = Depends(require_role(Role.ANALYST))
+        user: UserContext = Depends(require_jwt_role(Role.ANALYST))
     ):
         """
         Analyzes a single case entered by hand across 5 optional agency sections.
@@ -2824,9 +2911,31 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     ):
         """
         Retrieves the active authorized dataset analysis for the caller's session.
-        Viewers MUST only ever receive approved and published datasets (never drafts).
-        Admins and Analysts resolve per-user active dataset selection.
+        Viewers and API-key clients MUST only ever receive approved and published datasets (never drafts).
+        API-key clients never read, create, update, or reset user_active_datasets rows.
+        Admins and Analysts with JWT auth resolve per-user active dataset selection.
         """
+        if user.auth_method != "jwt":
+            pub = _resolve_published_dataset_info()
+            if not pub or not pub.get("analysis_result"):
+                return sanitize_and_verify_payload({
+                    "status": "empty",
+                    "message": "No dataset analyzed yet. No approved and published dataset is currently available. An Administrator must review and publish an analyzed dataset before aggregate analytics become visible for viewing.",
+                    "dataset_id": None,
+                    "dataset_label": None,
+                    "is_published": False,
+                    "analysis_result": None
+                }, epsilon_cost=0.0, query_id="datasets_active_empty")
+            return sanitize_and_verify_payload({
+                "status": "success",
+                "dataset_id": pub["dataset_id"],
+                "dataset_label": pub.get("dataset_label"),
+                "updated_at": pub.get("updated_at"),
+                "updated_by": pub.get("updated_by"),
+                "is_published": True,
+                "analysis_result": pub["analysis_result"]
+            }, epsilon_cost=0.0, query_id="datasets_active")
+
         # Resolve active dataset record for user
         rec = UserActiveDatasetRepository.get_active(user.user_id)
 
@@ -2985,60 +3094,64 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
         - Expired drafts: strictly excluded for all roles.
         Resolves per-user active dataset state exactly once to populate is_active and active_dataset_id.
         """
-        # 1. Resolve requesting user's active dataset state exactly once
-        rec = UserActiveDatasetRepository.get_active(user.user_id)
-        active_dataset_id = None
-        if rec:
-            if rec.explicitly_cleared:
-                active_dataset_id = None
-            elif rec.is_sample:
-                active_dataset_id = "sample"
-            elif rec.active_dataset_id is not None:
-                ds_id = rec.active_dataset_id
-                ds_candidate = DatasetRepository.get_dataset(ds_id)
-                is_valid = True
-                if not ds_candidate:
-                    if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets:
-                        ds_candidate = {
-                            "id": ds_id,
-                            "status": "published" if DATA_STORE.registered_datasets[ds_id].get("is_published") else "draft",
-                            "created_by": DATA_STORE.registered_datasets[ds_id].get("created_by") or DATA_STORE.registered_datasets[ds_id].get("updated_by"),
-                            "expires_at": DATA_STORE.registered_datasets[ds_id].get("expires_at")
-                        }
-                    else:
-                        is_valid = False
-
-                if is_valid and ds_candidate:
-                    c_status = ds_candidate.get("status")
-                    if c_status == "draft":
-                        if user.role == Role.VIEWER:
-                            is_valid = False
-                        elif _is_draft_expired(ds_candidate.get("expires_at")):
-                            is_valid = False
-                        elif user.role != Role.ADMIN and str(ds_candidate.get("created_by") or "") != str(user.user_id):
-                            is_valid = False
-                    elif c_status != "published":
-                        is_valid = False
-
-                if is_valid:
-                    an_candidate = AnalysisRepository.get_analysis(ds_id)
-                    if not an_candidate or not an_candidate.get("aggregates"):
-                        if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets and DATA_STORE.registered_datasets[ds_id].get("analysis_result"):
-                            pass
+        # 1. Resolve requesting user's active dataset state exactly once (JWT only; API keys resolve published default only)
+        if user.auth_method != "jwt":
+            pub_info = _resolve_published_dataset_info()
+            active_dataset_id = pub_info["dataset_id"] if pub_info else None
+        else:
+            rec = UserActiveDatasetRepository.get_active(user.user_id)
+            active_dataset_id = None
+            if rec:
+                if rec.explicitly_cleared:
+                    active_dataset_id = None
+                elif rec.is_sample:
+                    active_dataset_id = "sample"
+                elif rec.active_dataset_id is not None:
+                    ds_id = rec.active_dataset_id
+                    ds_candidate = DatasetRepository.get_dataset(ds_id)
+                    is_valid = True
+                    if not ds_candidate:
+                        if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets:
+                            ds_candidate = {
+                                "id": ds_id,
+                                "status": "published" if DATA_STORE.registered_datasets[ds_id].get("is_published") else "draft",
+                                "created_by": DATA_STORE.registered_datasets[ds_id].get("created_by") or DATA_STORE.registered_datasets[ds_id].get("updated_by"),
+                                "expires_at": DATA_STORE.registered_datasets[ds_id].get("expires_at")
+                            }
                         else:
                             is_valid = False
 
-                if is_valid:
-                    active_dataset_id = ds_id
+                    if is_valid and ds_candidate:
+                        c_status = ds_candidate.get("status")
+                        if c_status == "draft":
+                            if user.role == Role.VIEWER:
+                                is_valid = False
+                            elif _is_draft_expired(ds_candidate.get("expires_at")):
+                                is_valid = False
+                            elif user.role != Role.ADMIN and str(ds_candidate.get("created_by") or "") != str(user.user_id):
+                                is_valid = False
+                        elif c_status != "published":
+                            is_valid = False
+
+                    if is_valid:
+                        an_candidate = AnalysisRepository.get_analysis(ds_id)
+                        if not an_candidate or not an_candidate.get("aggregates"):
+                            if not is_postgres_enabled() and ds_id in DATA_STORE.registered_datasets and DATA_STORE.registered_datasets[ds_id].get("analysis_result"):
+                                pass
+                            else:
+                                is_valid = False
+
+                    if is_valid:
+                        active_dataset_id = ds_id
+                    else:
+                        UserActiveDatasetRepository.reset_to_initial(user.user_id)
+                        active_dataset_id = None
                 else:
-                    UserActiveDatasetRepository.reset_to_initial(user.user_id)
-                    active_dataset_id = None
+                    pub_info = _resolve_published_dataset_info()
+                    active_dataset_id = pub_info["dataset_id"] if pub_info else None
             else:
                 pub_info = _resolve_published_dataset_info()
                 active_dataset_id = pub_info["dataset_id"] if pub_info else None
-        else:
-            pub_info = _resolve_published_dataset_info()
-            active_dataset_id = pub_info["dataset_id"] if pub_info else None
 
         # 2. Gather candidates from DatasetRepository and local fallback
         repo_datasets = DatasetRepository.list_datasets()
@@ -3105,8 +3218,8 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
                 # Published datasets are accessible to all roles
                 pass
             else:
-                # Draft dataset handling
-                if user.role == Role.VIEWER:
+                # Draft dataset handling: never exposed to non-JWT (API-key) callers or Viewers
+                if user.auth_method != "jwt" or user.role == Role.VIEWER:
                     continue
                 # Expired drafts are excluded for all roles (including Admin)
                 if _is_draft_expired(cand.get("expires_at")):
@@ -3234,6 +3347,11 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
 
         # 3. Access control & authorization (evaluated BEFORE expiration to prevent probe leaks)
         if not is_pub:
+            if user.auth_method != "jwt":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Individual JWT authentication is required to access unpublished draft datasets."
+                )
             # A. Viewers never have access to unpublished drafts
             if user.role == Role.VIEWER:
                 raise HTTPException(
@@ -3285,7 +3403,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset_id}/publish", tags=["Datasets (Admin Only)"])
     def publish_dataset_endpoint(
         dataset_id: str,
-        user: UserContext = Depends(require_role(Role.ADMIN))
+        user: UserContext = Depends(require_jwt_role(Role.ADMIN))
     ):
         """
         Approves and publishes an analyzed dataset, making its aggregate results available to Viewers.
@@ -3426,7 +3544,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset_id}/unpublish", tags=["Datasets (Admin Only)"])
     def unpublish_dataset_endpoint(
         dataset_id: str,
-        user: UserContext = Depends(require_role(Role.ADMIN))
+        user: UserContext = Depends(require_jwt_role(Role.ADMIN))
     ):
         """
         Revokes publication of an analyzed dataset, reverting status to 'draft'.
@@ -3538,7 +3656,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
     @app.post("/api/v1/datasets/active", tags=["Datasets (Analyst+)"])
     def activate_registered_dataset_endpoint(
         request_body: SetActiveDatasetRequest,
-        user: UserContext = Depends(require_role(Role.ANALYST))
+        user: UserContext = Depends(require_jwt_role(Role.ANALYST))
     ):
         """
         Selects and activates a registered dataset for the authenticated user session.
@@ -3592,7 +3710,7 @@ def create_app(data_dir: str = DEFAULT_DATA_DIR) -> FastAPI:
 
     @app.delete("/api/v1/datasets/active", tags=["Datasets (Analyst+)"])
     def delete_active_dataset_endpoint(
-        user: UserContext = Depends(require_role(Role.ANALYST))
+        user: UserContext = Depends(require_jwt_role(Role.ANALYST))
     ):
         """
         Clears the active dataset for the authenticated user session.

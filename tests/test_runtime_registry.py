@@ -26,18 +26,22 @@ REGISTRY_PATH = os.path.join("data", ".active_analysis_registry.json")
 
 @pytest.fixture(autouse=True)
 def clean_registry():
-    """Ensure registry file is cleaned before and after each test."""
+    """Ensure registry file and global DATA_STORE reference are restored after each test."""
+    orig_data_store = api_mod.DATA_STORE
     if os.path.exists(REGISTRY_PATH):
         try:
             os.remove(REGISTRY_PATH)
         except Exception:
             pass
-    yield
-    if os.path.exists(REGISTRY_PATH):
-        try:
-            os.remove(REGISTRY_PATH)
-        except Exception:
-            pass
+    try:
+        yield
+    finally:
+        api_mod.DATA_STORE = orig_data_store
+        if os.path.exists(REGISTRY_PATH):
+            try:
+                os.remove(REGISTRY_PATH)
+            except Exception:
+                pass
 
 
 def test_registry_file_missing_created_with_sample_dataset_published():

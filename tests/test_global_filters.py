@@ -7,18 +7,24 @@ import os
 import pytest
 from starlette.testclient import TestClient
 from src.api import create_app, DATA_STORE
+from src.auth import create_access_token
 from src.privacy import get_configured_total_budget
 
 
 @pytest.fixture(scope="module")
 def api_client():
     """Initializes FastAPI TestClient with fresh cache and budget."""
-    app = create_app(data_dir="data")
-    DATA_STORE.budget_tracker.reset()
-    DATA_STORE.audit_logger.clear()
-    DATA_STORE.filter_cache.clear()
-    client = TestClient(app)
-    yield client
+    mp = pytest.MonkeyPatch()
+    mp.setenv("JWT_SECRET_KEY", "global-filters-test-jwt-secret-key-32b!!")
+    try:
+        app = create_app(data_dir="data")
+        DATA_STORE.budget_tracker.reset()
+        DATA_STORE.audit_logger.clear()
+        DATA_STORE.filter_cache.clear()
+        client = TestClient(app)
+        yield client
+    finally:
+        mp.undo()
 
 
 @pytest.fixture
@@ -29,6 +35,16 @@ def auth_headers():
 @pytest.fixture
 def admin_headers():
     return {"X-API-Key": "admin-key-leaky-2026"}
+
+
+@pytest.fixture
+def admin_jwt_headers(api_client):
+    token = create_access_token(
+        user_id="jwt_admin_filters",
+        username="admin_filters",
+        role="admin"
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 # ==============================================================================
@@ -279,7 +295,7 @@ def test_configurable_budget_env_var(monkeypatch):
     assert get_configured_total_budget() == 15.5
 
 
-def test_admin_reset_privacy_budget_endpoint(api_client, admin_headers, auth_headers):
+def test_admin_reset_privacy_budget_endpoint(api_client, admin_jwt_headers, auth_headers):
     """
     Verifies that POST /api/v1/privacy/budget/reset allows admins to reset the budget,
     clears filter cache, and denies access to non-admins.
@@ -296,7 +312,7 @@ def test_admin_reset_privacy_budget_endpoint(api_client, admin_headers, auth_hea
     res_reset = api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 20.0, "total_delta": 1e-4},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert res_reset.status_code == 200
     body = res_reset.json()
@@ -309,7 +325,7 @@ def test_admin_reset_privacy_budget_endpoint(api_client, admin_headers, auth_hea
     res_reset_default = api_client.post(
         "/api/v1/privacy/budget/reset",
         json={},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert res_reset_default.status_code == 200
     assert res_reset_default.json()["new_total_epsilon"] >= 10.0
@@ -368,7 +384,7 @@ def test_cached_repeated_categories_spend_zero_budget(api_client, auth_headers):
     assert DATA_STORE.budget_tracker.remaining_epsilon == rem_after_first
 
 
-def test_budget_exhaustion_allows_cached_queries_and_blocks_fresh(api_client, admin_headers, auth_headers):
+def test_budget_exhaustion_allows_cached_queries_and_blocks_fresh(api_client, admin_jwt_headers, auth_headers):
     """
     Verifies Requirement 4:
     When the privacy budget is exhausted (0.0 eps remaining):
@@ -382,7 +398,7 @@ def test_budget_exhaustion_allows_cached_queries_and_blocks_fresh(api_client, ad
     api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 0.05},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert DATA_STORE.budget_tracker.remaining_epsilon == pytest.approx(0.05, abs=1e-4)
 
@@ -406,7 +422,7 @@ def test_budget_exhaustion_allows_cached_queries_and_blocks_fresh(api_client, ad
     res_reset = api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 10.0},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert res_reset.status_code == 200
 
@@ -415,12 +431,12 @@ def test_budget_exhaustion_allows_cached_queries_and_blocks_fresh(api_client, ad
     assert res_fresh_retry.status_code == 200
 
 
-def test_privacy_diagnostics_reflects_live_budget(api_client, admin_headers):
+def test_privacy_diagnostics_reflects_live_budget(api_client, admin_headers, admin_jwt_headers):
     """Verifies that GET /api/v1/privacy/diagnostics dynamically reflects live budget tracker."""
     api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 12.5},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
 
     res = api_client.get("/api/v1/privacy/diagnostics", headers=admin_headers)
@@ -436,7 +452,7 @@ def test_privacy_diagnostics_reflects_live_budget(api_client, admin_headers):
 # 11. Role-Based Privacy Settings & Viewer Modification Restriction Tests
 # ==============================================================================
 
-def test_privacy_settings_endpoint_permissions(api_client, admin_headers, auth_headers):
+def test_privacy_settings_endpoint_permissions(api_client, admin_headers, admin_jwt_headers, auth_headers):
     """
     Verifies Phase 2 Privacy Settings RBAC:
     - Viewers and Analysts have read-only access (GET /api/v1/privacy/settings).
@@ -492,11 +508,11 @@ def test_privacy_settings_endpoint_permissions(api_client, admin_headers, auth_h
     )
     assert res_funnel_override_k.status_code == 403
 
-    # 6. Admin can update privacy settings
+    # 6. Admin can update privacy settings via Admin JWT
     res_post_admin = api_client.post(
         "/api/v1/privacy/settings",
         json={"epsilon": 0.35, "k_threshold": 7, "total_epsilon": 15.0},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert res_post_admin.status_code == 200
     admin_body = res_post_admin.json()
@@ -515,7 +531,7 @@ def test_privacy_settings_endpoint_permissions(api_client, admin_headers, auth_h
     api_client.post(
         "/api/v1/privacy/settings",
         json={"epsilon": 0.25, "k_threshold": 5, "total_epsilon": 10.0},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
 
 

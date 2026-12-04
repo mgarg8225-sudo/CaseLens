@@ -8,17 +8,23 @@ import pytest
 from starlette.testclient import TestClient
 
 from src.api import create_app, Role, API_KEYS, DATA_STORE
+from src.auth import create_access_token
 
 
 @pytest.fixture(scope="module")
 def api_client():
     """Initializes the FastAPI TestClient on the primary data repository."""
-    app = create_app(data_dir="data")
-    # Reset privacy budget for clean test execution
-    DATA_STORE.budget_tracker.reset()
-    DATA_STORE.audit_logger.clear()
-    client = TestClient(app)
-    yield client
+    mp = pytest.MonkeyPatch()
+    mp.setenv("JWT_SECRET_KEY", "test-api-jwt-secret-key-32-bytes-minimum!!")
+    try:
+        app = create_app(data_dir="data")
+        # Reset privacy budget for clean test execution
+        DATA_STORE.budget_tracker.reset()
+        DATA_STORE.audit_logger.clear()
+        client = TestClient(app)
+        yield client
+    finally:
+        mp.undo()
 
 
 # ==============================================================================
@@ -294,14 +300,19 @@ def test_privacy_budget_sequential_composition_exhaustion(api_client):
     Tests that multiple queries consume privacy budget and that
     exhaustion triggers HTTP 429 Too Many Requests.
     """
-    admin_headers = {"X-API-Key": "admin-key-leaky-2026"}
+    admin_token = create_access_token(
+        user_id="jwt_admin_budget_seq",
+        username="admin_budget_seq",
+        role="admin"
+    )
+    admin_jwt_headers = {"Authorization": f"Bearer {admin_token}"}
     analyst_headers = {"X-API-Key": "analyst-key-leaky-2026"}
 
-    # 1. Reset budget to small limit (0.3 epsilon)
+    # 1. Reset budget to small limit (0.3 epsilon) via Admin JWT
     reset_resp = api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 0.3, "total_delta": 1e-4},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert reset_resp.status_code == 200
     assert reset_resp.json()["remaining_epsilon"] == 0.3
@@ -325,11 +336,11 @@ def test_privacy_budget_sequential_composition_exhaustion(api_client):
     assert res2.status_code == 429
     assert "Privacy budget exceeded" in res2.json()["detail"]
 
-    # 4. Admin resets budget to 10.0 -> Query succeeds again
+    # 4. Admin resets budget to 10.0 via Admin JWT -> Query succeeds again
     reset_resp2 = api_client.post(
         "/api/v1/privacy/budget/reset",
         json={"total_epsilon": 10.0, "total_delta": 1e-4},
-        headers=admin_headers
+        headers=admin_jwt_headers
     )
     assert reset_resp2.status_code == 200
 

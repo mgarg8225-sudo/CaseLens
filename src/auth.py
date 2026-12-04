@@ -11,6 +11,7 @@ Phase A of CaseLens Security Architecture:
 5. Admin User Management: Secure endpoints to create, list, deactivate, and activate users.
 """
 
+import logging
 import os
 import re
 import json
@@ -18,6 +19,8 @@ import uuid
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any, Optional
+
+logger = logging.getLogger("caselens.auth")
 
 import duckdb
 import jwt
@@ -293,11 +296,41 @@ def close_db(db_path: Optional[str] = None) -> None:
 # 5. Core User CRUD & Authentication Operations
 # ==============================================================================
 
+def _should_use_postgres_auth() -> bool:
+    """Returns True when PostgreSQL persistence is active and should serve as auth source of truth."""
+    from src.database import is_postgres_enabled
+    return is_postgres_enabled()
+
+
+def _ensure_duckdb_auth_allowed(db_path: Optional[str] = None) -> None:
+    """
+    Ensures DuckDB auth fallback is only used in explicitly authorized local/dev/test contexts
+    (or explicit temporary test DB paths under pytest). Fails closed in production/staging.
+    """
+    from src.database import verify_repository_fallback_allowed
+    if db_path is not None and "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    verify_repository_fallback_allowed()
+
+
+def _parse_optional_auth_ts(val: Any) -> Optional[datetime]:
+    """Parses an ISO-8601 timestamp string or normalizes naive datetime to UTC."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    if isinstance(val, str) and val.strip():
+        clean = val.strip()
+        if clean.endswith("Z"):
+            clean = clean[:-1] + "+00:00"
+        dt = datetime.fromisoformat(clean)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+
+
 def _row_to_user(row: tuple) -> Dict[str, Any]:
     """Maps a users table row tuple to a dictionary."""
-    locked_val = row[8]
-    if locked_val is not None and hasattr(locked_val, "tzinfo") and locked_val.tzinfo is None:
-        locked_val = locked_val.replace(tzinfo=timezone.utc)
+    locked_val = _parse_optional_auth_ts(row[8])
     
     return {
         "id": row[0],
@@ -312,22 +345,71 @@ def _row_to_user(row: tuple) -> Dict[str, Any]:
     }
 
 
-def get_user_by_username(username: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Retrieves a user by username (case-insensitive) using parameterized SQL."""
-    conn = get_db(db_path)
-    res = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", [username.strip()]).fetchall()
-    if not res:
+def _normalize_pg_user_dict(user: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Normalizes AuthUserRepository timestamps for internal auth consumers."""
+    if not user:
         return None
-    return _row_to_user(res[0])
+    norm = dict(user)
+    norm["locked_until"] = _parse_optional_auth_ts(norm.get("locked_until"))
+    return norm
 
 
-def get_user_by_id(user_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Retrieves a user by ID using parameterized SQL."""
+def get_user_by_username(
+    username: str,
+    db_path: Optional[str] = None,
+    include_password_hash: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Retrieves a user by username (case-insensitive) from PostgreSQL or authorized DuckDB fallback."""
+    if not isinstance(username, str) or not username.strip():
+        return None
+    clean_username = username.strip()
+
+    if _should_use_postgres_auth():
+        from src.repository import AuthUserRepository
+        user = AuthUserRepository.get_by_username(
+            clean_username,
+            include_password_hash=include_password_hash,
+        )
+        return _normalize_pg_user_dict(user)
+
+    _ensure_duckdb_auth_allowed(db_path)
     conn = get_db(db_path)
-    res = conn.execute("SELECT * FROM users WHERE id = ?", [user_id]).fetchall()
+    res = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", [clean_username]).fetchall()
     if not res:
         return None
-    return _row_to_user(res[0])
+    user_dict = _row_to_user(res[0])
+    if not include_password_hash:
+        user_dict.pop("password_hash", None)
+    return user_dict
+
+
+def get_user_by_id(
+    user_id: str,
+    db_path: Optional[str] = None,
+    include_password_hash: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Retrieves a user by ID from PostgreSQL or authorized DuckDB fallback."""
+    if not isinstance(user_id, str) or not user_id.strip():
+        return None
+    clean_id = user_id.strip()
+
+    if _should_use_postgres_auth():
+        from src.repository import AuthUserRepository
+        user = AuthUserRepository.get_by_id(
+            clean_id,
+            include_password_hash=include_password_hash,
+        )
+        return _normalize_pg_user_dict(user)
+
+    _ensure_duckdb_auth_allowed(db_path)
+    conn = get_db(db_path)
+    res = conn.execute("SELECT * FROM users WHERE id = ?", [clean_id]).fetchall()
+    if not res:
+        return None
+    user_dict = _row_to_user(res[0])
+    if not include_password_hash:
+        user_dict.pop("password_hash", None)
+    return user_dict
 
 
 def create_user_record(
@@ -362,7 +444,7 @@ def create_user_record(
         agency = role_clean
 
     # Check for existing user
-    existing = get_user_by_username(username_clean, db_path=db_path)
+    existing = get_user_by_username(username_clean, db_path=db_path, include_password_hash=False)
     if existing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -375,6 +457,27 @@ def create_user_record(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     user_id = str(uuid.uuid4())
+    if _should_use_postgres_auth():
+        from src.repository import AuthUserRepository
+        try:
+            created = AuthUserRepository.create_user(
+                user_id=user_id,
+                username=username_clean,
+                password_hash=pw_hash,
+                role=role_clean,
+                agency=agency,
+                district=district,
+                is_active=bool(is_active),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Username '{username_clean}' already exists."
+            ) from exc
+        created.pop("password_hash", None)
+        return created
+
+    _ensure_duckdb_auth_allowed(db_path)
     conn = get_db(db_path)
     conn.execute(
         """
@@ -384,7 +487,7 @@ def create_user_record(
         [user_id, username_clean, pw_hash, role_clean, agency, district, is_active]
     )
 
-    created = get_user_by_id(user_id, db_path=db_path)
+    created = get_user_by_id(user_id, db_path=db_path, include_password_hash=False)
     # Never return password_hash in response
     if created:
         created_safe = dict(created)
@@ -395,13 +498,24 @@ def create_user_record(
 
 def set_user_active_status(user_id: str, is_active: bool, db_path: Optional[str] = None) -> Dict[str, Any]:
     """Updates user active status (activate/deactivate)."""
-    user = get_user_by_id(user_id, db_path=db_path)
+    if _should_use_postgres_auth():
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        from src.repository import AuthUserRepository
+        updated = AuthUserRepository.set_active_status(user_id.strip(), bool(is_active))
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+        updated.pop("password_hash", None)
+        return updated
+
+    _ensure_duckdb_auth_allowed(db_path)
+    user = get_user_by_id(user_id, db_path=db_path, include_password_hash=False)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
     conn = get_db(db_path)
     conn.execute("UPDATE users SET is_active = ? WHERE id = ?", [is_active, user_id])
-    updated = get_user_by_id(user_id, db_path=db_path)
+    updated = get_user_by_id(user_id, db_path=db_path, include_password_hash=False)
     safe = dict(updated)
     safe.pop("password_hash", None)
     return safe
@@ -409,6 +523,11 @@ def set_user_active_status(user_id: str, is_active: bool, db_path: Optional[str]
 
 def list_all_users(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """Lists all users without password hashes."""
+    if _should_use_postgres_auth():
+        from src.repository import AuthUserRepository
+        return AuthUserRepository.list_users(limit=10000, offset=0)
+
+    _ensure_duckdb_auth_allowed(db_path)
     conn = get_db(db_path)
     rows = conn.execute("""
         SELECT id, username, role, agency, district, is_active, failed_attempts, locked_until
@@ -417,9 +536,7 @@ def list_all_users(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
 
     users = []
     for r in rows:
-        locked_val = r[7]
-        if locked_val is not None and hasattr(locked_val, "tzinfo") and locked_val.tzinfo is None:
-            locked_val = locked_val.replace(tzinfo=timezone.utc)
+        locked_val = _parse_optional_auth_ts(r[7])
         users.append({
             "id": r[0],
             "username": r[1],
@@ -433,19 +550,22 @@ def list_all_users(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     return users
 
 
+_DUMMY_ARGON2_HASH = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$9vX1/n8O1yW1s4iG123456789012345678901234567"
+
+
 def authenticate_user(username: str, password: str, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Authenticates a user with Argon2 password verification and lockout protection.
     - Locks account after 5 failed attempts for 15 minutes.
     - Generic error message to prevent username enumeration.
     """
-    user = get_user_by_username(username, db_path=db_path)
-    conn = get_db(db_path)
+    use_pg = _should_use_postgres_auth()
+    user = get_user_by_username(username, db_path=db_path, include_password_hash=True)
     now = datetime.now(timezone.utc)
 
     # Timing-attack resistance: if user does not exist, compute a dummy Argon2 verify
     if not user:
-        verify_password("$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$9vX1/n8O1yW1s4iG123456789012345678901234567", password)
+        verify_password(_DUMMY_ARGON2_HASH, password)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
@@ -453,20 +573,58 @@ def authenticate_user(username: str, password: str, db_path: Optional[str] = Non
         )
 
     # Check for active lockout
-    locked_until = user["locked_until"]
-    if locked_until is not None:
-        if now < locked_until:
-            rem_seconds = int((locked_until - now).total_seconds())
-            rem_minutes = max(1, rem_seconds // 60)
+    locked_until = _parse_optional_auth_ts(user.get("locked_until"))
+    if locked_until is not None and now < locked_until:
+        rem_seconds = int((locked_until - now).total_seconds())
+        rem_minutes = max(1, rem_seconds // 60)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Account is temporarily locked due to excessive failed attempts. Try again in {rem_minutes} minutes."
+        )
+
+    if use_pg:
+        from src.repository import AuthUserRepository
+
+        if not verify_password(user["password_hash"], password):
+            updated = AuthUserRepository.record_failed_login(
+                user["id"],
+                max_attempts=DEFAULT_LOCKOUT_ATTEMPTS,
+                lockout_minutes=LOCKOUT_DURATION_MINUTES,
+                now_ts=now,
+            )
+            upd_locked = _parse_optional_auth_ts(updated.get("locked_until")) if updated else None
+            if updated and (
+                (upd_locked is not None and upd_locked > now)
+                or int(updated.get("failed_attempts", 0)) >= DEFAULT_LOCKOUT_ATTEMPTS
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Account has been locked for {LOCKOUT_DURATION_MINUTES} minutes due to {DEFAULT_LOCKOUT_ATTEMPTS} failed login attempts."
+                )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username or password.",
+                headers={"WWW-Authenticate": "Bearer"}
+            )
+
+        if not user["is_active"]:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Account is temporarily locked due to excessive failed attempts. Try again in {rem_minutes} minutes."
+                detail="Account is deactivated. Please contact an administrator."
             )
-        else:
-            # Lockout expired, reset attempts
-            conn.execute("UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?", [user["id"]])
-            user["failed_attempts"] = 0
-            user["locked_until"] = None
+
+        reset_user = AuthUserRepository.reset_login_state(user["id"], now_ts=now) or user
+        safe_user = dict(reset_user)
+        safe_user.pop("password_hash", None)
+        return safe_user
+
+    _ensure_duckdb_auth_allowed(db_path)
+    conn = get_db(db_path)
+    if locked_until is not None:
+        # Lockout expired, reset attempts
+        conn.execute("UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?", [user["id"]])
+        user["failed_attempts"] = 0
+        user["locked_until"] = None
 
     # Verify Password
     if not verify_password(user["password_hash"], password):
@@ -546,6 +704,92 @@ class UserContext(BaseModel):
 # 7. FastAPI Auth Dependencies & Router
 # ==============================================================================
 
+def _is_synthetic_jwt_allowed() -> bool:
+    """
+    Allows synthetic JWT identities without DB backing ONLY in explicitly authorized
+    local/test non-PostgreSQL runs (never in PostgreSQL mode, production, or staging).
+    """
+    if _should_use_postgres_auth():
+        return False
+    from src.database import is_production_or_staging, is_explicit_development_or_test
+    if is_production_or_staging():
+        return False
+    if os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"):
+        return False
+    if not is_explicit_development_or_test():
+        return False
+    if os.environ.get("CASELENS_STRICT_JWT_USERS", "").strip() == "1":
+        return False
+    return (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("CASELENS_TEST_AUTH", "").strip() == "1"
+        or os.environ.get("ALLOW_IN_MEMORY_FALLBACK", "").strip() == "1"
+    )
+
+
+def authenticate_jwt_token(raw_token: str) -> Dict[str, Any]:
+    """
+    Shared JWT authentication and live account verification helper.
+    1. Validates JWT signature, expiry, and required claims cleanly.
+    2. Looks up account via PostgreSQL (AuthUserRepository) or authorized DuckDB fallback.
+    3. Rejects confirmed deactivated accounts with HTTP 403.
+    4. Rejects missing/invalid account identities with HTTP 401 (preserving synthetic claims
+       only when _is_synthetic_jwt_allowed() is strictly true).
+    5. Fails closed (HTTP 503) if database verification fails in PostgreSQL mode or
+       unauthorized environments.
+    """
+    payload = decode_access_token(raw_token)
+    uid = payload.get("user_id") or payload.get("sub")
+    role_claim = payload.get("role")
+    if not isinstance(uid, str) or not uid.strip() or not isinstance(role_claim, str) or not role_claim.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token claims.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    uid = uid.strip()
+
+    try:
+        user = get_user_by_id(uid, include_password_hash=False)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("JWT account verification unavailable: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service unavailable: unable to verify account status.",
+        ) from exc
+
+    if user is None:
+        if _is_synthetic_jwt_allowed():
+            return {
+                "user_id": uid,
+                "username": str(payload.get("username") or "user"),
+                "role": str(role_claim),
+                "agency": payload.get("agency"),
+                "district": payload.get("district"),
+            }
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication account not found or no longer valid.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not user.get("is_active", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is deactivated. Please contact an administrator.",
+        )
+
+    return {
+        "user_id": str(user["id"]),
+        "username": str(user["username"]),
+        "role": str(user["role"]),
+        "agency": user.get("agency"),
+        "district": user.get("district"),
+    }
+
+
 def get_current_authenticated_user(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
@@ -559,15 +803,15 @@ def get_current_authenticated_user(
     # 1. Check Bearer Token (JWT)
     if authorization and authorization.lower().startswith("bearer "):
         raw_token = authorization[7:].strip()
-        # Decode and validate signature
+        # Decode, validate signature, and verify live account status
         if raw_token.count(".") == 2:
-            payload = decode_access_token(raw_token)
+            acct = authenticate_jwt_token(raw_token)
             return UserContext(
-                user_id=payload["user_id"],
-                username=payload.get("username", "user"),
-                role=payload["role"],
-                agency=payload.get("agency"),
-                district=payload.get("district"),
+                user_id=acct["user_id"],
+                username=acct["username"],
+                role=acct["role"],
+                agency=acct.get("agency"),
+                district=acct.get("district"),
                 auth_method="jwt"
             )
         # Check if Bearer token matches configured API keys
@@ -608,6 +852,16 @@ def require_admin_user(current_user: UserContext = Depends(get_current_authentic
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Forbidden: Admin privileges required. Caller has role '{current_user.role}'."
+        )
+    return current_user
+
+
+def require_jwt_admin_user(current_user: UserContext = Depends(require_admin_user)) -> UserContext:
+    """Dependency enforcing admin privileges AND individual JWT authentication."""
+    if current_user.auth_method != "jwt":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Individual JWT authentication is required for user administration."
         )
     return current_user
 
@@ -654,7 +908,7 @@ def get_current_user_profile(user: UserContext = Depends(get_current_authenticat
 @auth_router.post("/users", response_model=Dict[str, Any], status_code=status.HTTP_201_CREATED)
 def create_new_user(
     request: CreateUserRequest,
-    admin: UserContext = Depends(require_admin_user)
+    admin: UserContext = Depends(require_jwt_admin_user)
 ):
     """Admin-only endpoint to create a new institutional user."""
     created = create_user_record(
@@ -668,7 +922,7 @@ def create_new_user(
 
 
 @auth_router.get("/users", response_model=List[Dict[str, Any]])
-def list_users(admin: UserContext = Depends(require_admin_user)):
+def list_users(admin: UserContext = Depends(require_jwt_admin_user)):
     """Admin-only endpoint to list all users in the system."""
     return list_all_users()
 
@@ -676,7 +930,7 @@ def list_users(admin: UserContext = Depends(require_admin_user)):
 @auth_router.patch("/users/{user_id}/deactivate", response_model=Dict[str, Any])
 def deactivate_user(
     user_id: str,
-    admin: UserContext = Depends(require_admin_user)
+    admin: UserContext = Depends(require_jwt_admin_user)
 ):
     """Admin-only endpoint to deactivate an account."""
     return set_user_active_status(user_id, is_active=False)
@@ -685,7 +939,7 @@ def deactivate_user(
 @auth_router.patch("/users/{user_id}/activate", response_model=Dict[str, Any])
 def activate_user(
     user_id: str,
-    admin: UserContext = Depends(require_admin_user)
+    admin: UserContext = Depends(require_jwt_admin_user)
 ):
     """Admin-only endpoint to reactivate an account."""
     return set_user_active_status(user_id, is_active=True)

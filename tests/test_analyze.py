@@ -24,16 +24,27 @@ import pandas as pd
 from starlette.testclient import TestClient
 
 from src.api import create_app, DATA_STORE
+from src.auth import create_access_token
 from src.upload_analysis import REQUIRED_COLUMNS, LINKAGE_METHOD_NAME
 
 
 @pytest.fixture(scope="module")
 def api_client():
-    """Initializes the FastAPI TestClient on primary data repository."""
-    app = create_app(data_dir="data")
-    DATA_STORE.budget_tracker.reset()
-    client = TestClient(app)
-    yield client
+    """Initializes the FastAPI TestClient on primary data repository with isolated JWT secret."""
+    mp = pytest.MonkeyPatch()
+    mp.setenv("JWT_SECRET_KEY", "analyze-test-jwt-secret-key-32-bytes-minimum!!")
+    try:
+        app = create_app(data_dir="data")
+        DATA_STORE.budget_tracker.reset()
+        client = TestClient(app)
+        yield client
+    finally:
+        mp.undo()
+
+
+def _jwt_headers(user_id: str, role: str) -> dict:
+    token = create_access_token(user_id=user_id, username=user_id, role=role)
+    return {"Authorization": f"Bearer {token}"}
 
 
 ANALYST_HEADERS = {"X-API-Key": "analyst-key-leaky-2026"}
@@ -88,7 +99,7 @@ def test_missing_column_error(api_client):
         "court": ("court.csv", court_csv.encode("utf-8"), "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     detail = resp.json()["detail"]
     assert "complainant_name" in detail
@@ -116,7 +127,7 @@ def test_size_limit_bytes_error(api_client):
         "court": ("court.csv", court_csv, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     detail = resp.json()["detail"]
     assert "5 MB" in detail or "limit" in detail.lower()
@@ -141,7 +152,7 @@ def test_size_limit_row_count_error(api_client):
         "court": ("court.csv", court_csv, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     detail = resp.json()["detail"]
     assert "2000" in detail
@@ -153,7 +164,7 @@ def test_size_limit_row_count_error(api_client):
 
 def test_sample_run(api_client):
     """Verifies running analysis on sample files produces expected KPIs, funnel, and linkage info."""
-    resp = api_client.post("/api/v1/analyze/sample?limit=50", headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/sample?limit=50", headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
     data = resp.json()
 
@@ -225,7 +236,7 @@ def test_single_case_misspelled_name_matching(api_client):
         }
     }
 
-    resp = api_client.post("/api/v1/analyze/case", json=case_payload, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/case", json=case_payload, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
     data = resp.json()
 
@@ -256,7 +267,7 @@ def test_single_case_missing_sections_error(api_client):
             "district": "D1_Suryapur"
         }
     }
-    resp = api_client.post("/api/v1/analyze/case", json=payload_one_sec, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/case", json=payload_one_sec, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     assert "At least 2" in resp.json()["detail"]
 
@@ -280,7 +291,7 @@ def test_single_case_invalid_dates_error(api_client):
             "verdict_date": "2023-01-01"  # Illogical: Verdict year earlier than FIR!
         }
     }
-    resp = api_client.post("/api/v1/analyze/case", json=bad_dates_payload, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/case", json=bad_dates_payload, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     assert "precede" in resp.json()["detail"].lower() or "violation" in resp.json()["detail"].lower()
 
@@ -291,26 +302,29 @@ def test_single_case_invalid_dates_error(api_client):
 
 def test_role_restriction_viewer_gets_403(api_client):
     """Verifies that Viewers receive HTTP 403 Forbidden on all /analyze/... endpoints."""
-    # 1. Template
-    r_tmpl = api_client.get("/api/v1/analyze/template", headers=VIEWER_HEADERS)
-    assert r_tmpl.status_code == 403
-    assert "Forbidden" in r_tmpl.json()["detail"]
+    viewer_jwt = _jwt_headers("jwt_viewer_1", "viewer")
 
-    # 2. Sample
-    r_smpl = api_client.post("/api/v1/analyze/sample", headers=VIEWER_HEADERS)
-    assert r_smpl.status_code == 403
-    assert "Forbidden" in r_smpl.json()["detail"]
+    for hdrs in (VIEWER_HEADERS, viewer_jwt):
+        # 1. Template
+        r_tmpl = api_client.get("/api/v1/analyze/template", headers=hdrs)
+        assert r_tmpl.status_code == 403
+        assert "Forbidden" in r_tmpl.json()["detail"]
 
-    # 3. Upload
-    dummy_files = {"police_fir": ("fir.csv", b"fir_number\n", "text/csv")}
-    r_upld = api_client.post("/api/v1/analyze/upload", files=dummy_files, headers=VIEWER_HEADERS)
-    assert r_upld.status_code == 403
-    assert "Forbidden" in r_upld.json()["detail"]
+        # 2. Sample
+        r_smpl = api_client.post("/api/v1/analyze/sample", headers=hdrs)
+        assert r_smpl.status_code == 403
+        assert "Forbidden" in r_smpl.json()["detail"]
 
-    # 4. Case
-    r_case = api_client.post("/api/v1/analyze/case", json={"police_fir": {}}, headers=VIEWER_HEADERS)
-    assert r_case.status_code == 403
-    assert "Forbidden" in r_case.json()["detail"]
+        # 3. Upload
+        dummy_files = {"police_fir": ("fir.csv", b"fir_number\n", "text/csv")}
+        r_upld = api_client.post("/api/v1/analyze/upload", files=dummy_files, headers=hdrs)
+        assert r_upld.status_code == 403
+        assert "Forbidden" in r_upld.json()["detail"]
+
+        # 4. Case
+        r_case = api_client.post("/api/v1/analyze/case", json={"police_fir": {}}, headers=hdrs)
+        assert r_case.status_code == 403
+        assert "Forbidden" in r_case.json()["detail"]
 
 
 # ==============================================================================
@@ -335,7 +349,7 @@ def test_server_side_name_masking(api_client):
             "examination_date": "2024-01-11"
         }
     }
-    resp = api_client.post("/api/v1/analyze/case", json=payload, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/case", json=payload, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
     res_str = resp.text
     # Raw name must NOT be present as a value in the response
@@ -366,7 +380,7 @@ def test_audit_log_records_counts_only_never_data(api_client):
             "examination_date": "2024-03-02"
         }
     }
-    resp = api_client.post("/api/v1/analyze/case", json=case_payload, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/case", json=case_payload, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
 
     logs = DATA_STORE.audit_logger.get_logs(limit=10)
@@ -402,11 +416,13 @@ def test_data_json_files_byte_identical_before_and_after(api_client):
     # 1. Snapshot hashes before run
     hashes_before = compute_hashes()
 
+    analyst_jwt = _jwt_headers("jwt_analyst_1", "analyst")
+
     # 2. Run /analyze/template
-    api_client.get("/api/v1/analyze/template", headers=ANALYST_HEADERS)
+    api_client.get("/api/v1/analyze/template", headers=analyst_jwt)
 
     # 3. Run /analyze/sample
-    api_client.post("/api/v1/analyze/sample?limit=25", headers=ANALYST_HEADERS)
+    api_client.post("/api/v1/analyze/sample?limit=25", headers=analyst_jwt)
 
     # 4. Run /analyze/case
     api_client.post("/api/v1/analyze/case", json={
@@ -424,7 +440,7 @@ def test_data_json_files_byte_identical_before_and_after(api_client):
             "incident_date": "2024-02-01",
             "examination_date": "2024-02-02"
         }
-    }, headers=ANALYST_HEADERS)
+    }, headers=analyst_jwt)
 
     # 5. Snapshot hashes after run
     hashes_after = compute_hashes()
@@ -466,7 +482,7 @@ def test_csv_validation_with_aliases(api_client):
         "court": ("court.csv", court_csv, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200, f"Upload with aliases failed: {resp.text}"
     data = resp.json()
     assert data["summary_kpis"]["total_cases"] >= 1
@@ -493,7 +509,7 @@ def test_csv_validation_whitespace_and_case_insensitive(api_client):
         "court": ("court.csv", court_csv, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200, f"Upload with whitespace/case variations failed: {resp.text}"
 
 
@@ -513,7 +529,7 @@ def test_multi_file_missing_columns_error_message(api_client):
         "court": ("court.csv", court_csv, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 400
     detail = resp.json()["detail"]
     # Check that both files' missing columns are included in detail
@@ -561,7 +577,7 @@ def test_successful_upload_synthetic_csvs(api_client):
         "court": ("court.csv", court_rows, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
     res_data = resp.json()
     assert res_data["summary_kpis"]["total_cases"] >= 1
@@ -618,7 +634,7 @@ def test_multi_case_upload_cross_agency_processing_and_linking(api_client):
         "court": ("court.csv", court_rows, "text/csv")
     }
 
-    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ANALYST_HEADERS)
+    resp = api_client.post("/api/v1/analyze/upload", files=files, headers=_jwt_headers("jwt_analyst_1", "analyst"))
     assert resp.status_code == 200
     res = resp.json()
 

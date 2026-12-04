@@ -45,10 +45,24 @@ logger = logging.getLogger("caselens.repository")
 _is_dev_test = is_explicit_development_or_test
 
 VALID_ROLES = {"viewer", "analyst", "admin"}
+APP_USER_VALID_ROLES = {
+    "police",
+    "hospital",
+    "forensic",
+    "prosecutor",
+    "court",
+    "linkage_reviewer",
+    "auditor",
+    "public_viewer",
+    "admin",
+    "viewer",
+    "analyst",
+}
 
 # In-memory local stores for transparent local development and test fallback
 _local_store_lock = threading.RLock()
 _local_profiles: Dict[str, Dict[str, Any]] = {}
+_local_app_users: Dict[str, Dict[str, Any]] = {}
 _local_datasets: Dict[str, Dict[str, Any]] = {}
 _local_cases: Dict[str, List[Dict[str, Any]]] = {}  # dataset_id -> list of encrypted case dicts
 _local_analyses: Dict[str, Dict[str, Any]] = {}     # dataset_id -> analysis dict
@@ -2257,6 +2271,7 @@ class UserActiveDatasetRepository:
         with get_db_cursor(commit=True) as c:
             return _execute(c)
 
+
     @staticmethod
     def set_sample(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
         """Sets the benchmark sample dataset as active for the user."""
@@ -2306,6 +2321,7 @@ class UserActiveDatasetRepository:
 
         with get_db_cursor(commit=True) as c:
             return _execute(c)
+
 
     @staticmethod
     def clear_active(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
@@ -2357,6 +2373,7 @@ class UserActiveDatasetRepository:
         with get_db_cursor(commit=True) as c:
             return _execute(c)
 
+
     @staticmethod
     def reset_to_initial(user_id: str, cur: Optional[Any] = None) -> UserActiveDatasetRecord:
         """Resets the user's active state to the unselected initial state (Branch 4)."""
@@ -2406,3 +2423,739 @@ class UserActiveDatasetRepository:
 
         with get_db_cursor(commit=True) as c:
             return _execute(c)
+
+
+# ==============================================================================
+# 8. Application Auth Users Repository Foundation (PostgreSQL + Local Fallback)
+# ==============================================================================
+
+def _is_app_user_unique_violation(exc: BaseException) -> bool:
+    """Identifies PK/unique username violations from PostgreSQL or simulated drivers."""
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    msg = str(exc).lower()
+    return (
+        "duplicate key value violates unique constraint" in msg
+        or "uq_app_users_username_lower" in msg
+        or "app_users_pkey" in msg
+    )
+
+
+def _normalize_utc_ts(val: Optional[datetime]) -> datetime:
+    """Ensures a timezone-aware UTC datetime, defaulting to current UTC time."""
+    if val is None:
+        return datetime.now(timezone.utc)
+    if val.tzinfo is None:
+        return val.replace(tzinfo=timezone.utc)
+    return val.astimezone(timezone.utc)
+
+
+def _parse_optional_ts(val: Any) -> Optional[datetime]:
+    """Parses ISO strings or datetimes into timezone-aware UTC datetimes for comparisons."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return _normalize_utc_ts(val)
+    if isinstance(val, str):
+        clean = val.replace("Z", "+00:00") if val.endswith("Z") else val
+        return _normalize_utc_ts(datetime.fromisoformat(clean))
+    return None
+
+
+def _serialize_ts(val: Any) -> Optional[str]:
+    """Formats datetime or ISO timestamp strings safely for dictionary responses."""
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return _normalize_utc_ts(val).isoformat()
+    return str(val)
+
+
+class AuthUserRepository:
+    """
+    Repository foundation for application-managed user accounts backed by public.app_users.
+
+    Deployment note: Live compatibility with Supavisor/PgBouncer transaction-pooler vs session
+    mode (e.g., prepared statement settings) remains unverified until staging DB testing.
+    When is_postgres_enabled() is True, PostgreSQL errors propagate cleanly without silent fallback.
+    """
+
+    _SAFE_COLUMNS = (
+        "id, username, role, agency, district, is_active, "
+        "failed_attempts, locked_until, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _validate_user_id(user_id: str) -> str:
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("user_id must be a non-empty string.")
+        return user_id.strip()
+
+    @staticmethod
+    def _validate_username(username: str) -> str:
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("username must be a non-empty string.")
+        return username.strip()
+
+    @staticmethod
+    def _validate_role(role: str) -> str:
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError("role must be a non-empty string.")
+        norm_role = role.strip().lower()
+        if norm_role not in APP_USER_VALID_ROLES:
+            raise ValueError(
+                f"Invalid role '{role}'. Allowed roles: {sorted(APP_USER_VALID_ROLES)}"
+            )
+        return norm_role
+
+    @staticmethod
+    def _validate_failed_attempts(failed_attempts: Any) -> int:
+        if isinstance(failed_attempts, bool) or not isinstance(failed_attempts, int):
+            raise ValueError("failed_attempts must be a non-negative integer.")
+        if failed_attempts < 0:
+            raise ValueError("failed_attempts must be >= 0.")
+        return int(failed_attempts)
+
+    @staticmethod
+    def _validate_locked_until(locked_until: Any) -> Optional[datetime]:
+        if locked_until is None:
+            return None
+        if isinstance(locked_until, bool):
+            raise ValueError("locked_until must be None, a datetime, or an ISO-8601 string.")
+        if isinstance(locked_until, datetime):
+            return _normalize_utc_ts(locked_until)
+        if isinstance(locked_until, str):
+            text = locked_until.strip()
+            if not text:
+                raise ValueError("locked_until string cannot be empty or whitespace; pass None instead.")
+            try:
+                return _parse_optional_ts(text)
+            except Exception as exc:
+                raise ValueError(f"Invalid locked_until timestamp: {exc}") from exc
+        raise ValueError("locked_until must be None, a datetime, or an ISO-8601 string.")
+
+    @staticmethod
+    def _row_to_user_dict(
+        row: Dict[str, Any],
+        include_password_hash: bool = False
+    ) -> Dict[str, Any]:
+        user_dict: Dict[str, Any] = {
+            "id": str(row["id"]),
+            "username": str(row["username"]),
+            "role": str(row["role"]),
+            "agency": row.get("agency"),
+            "district": row.get("district"),
+            "is_active": bool(row.get("is_active", True)),
+            "failed_attempts": int(row.get("failed_attempts", 0)),
+            "locked_until": _serialize_ts(row.get("locked_until")),
+            "created_at": _serialize_ts(row.get("created_at")),
+            "updated_at": _serialize_ts(row.get("updated_at")),
+        }
+        if include_password_hash and "password_hash" in row:
+            user_dict["password_hash"] = row["password_hash"]
+        return user_dict
+
+    @staticmethod
+    def get_by_id(
+        user_id: str,
+        include_password_hash: bool = False,
+        cur: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieves an application user by primary key ID."""
+        uid = AuthUserRepository._validate_user_id(user_id)
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                rec = _local_app_users.get(uid)
+                if not rec:
+                    return None
+                return AuthUserRepository._row_to_user_dict(
+                    rec, include_password_hash=include_password_hash
+                )
+
+        cols = (
+            f"{AuthUserRepository._SAFE_COLUMNS}, password_hash"
+            if include_password_hash
+            else AuthUserRepository._SAFE_COLUMNS
+        )
+        sql = f"SELECT {cols} FROM public.app_users WHERE id = %s;"
+
+        def _execute(c: Any) -> Optional[Dict[str, Any]]:
+            c.execute(sql, (uid,))
+            row = c.fetchone()
+            if not row:
+                return None
+            return AuthUserRepository._row_to_user_dict(
+                row, include_password_hash=include_password_hash
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=False) as c:
+            return _execute(c)
+
+    @staticmethod
+    def get_by_username(
+        username: str,
+        include_password_hash: bool = False,
+        cur: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieves an application user by username (case-insensitive)."""
+        uname = AuthUserRepository._validate_username(username)
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            uname_low = uname.lower()
+            with _local_store_lock:
+                for rec in _local_app_users.values():
+                    if str(rec.get("username", "")).strip().lower() == uname_low:
+                        return AuthUserRepository._row_to_user_dict(
+                            rec, include_password_hash=include_password_hash
+                        )
+                return None
+
+        cols = (
+            f"{AuthUserRepository._SAFE_COLUMNS}, password_hash"
+            if include_password_hash
+            else AuthUserRepository._SAFE_COLUMNS
+        )
+        sql = f"SELECT {cols} FROM public.app_users WHERE LOWER(username) = LOWER(%s);"
+
+        def _execute(c: Any) -> Optional[Dict[str, Any]]:
+            c.execute(sql, (uname,))
+            row = c.fetchone()
+            if not row:
+                return None
+            return AuthUserRepository._row_to_user_dict(
+                row, include_password_hash=include_password_hash
+            )
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=False) as c:
+            return _execute(c)
+
+    @staticmethod
+    def create_user(
+        user_id: str,
+        username: str,
+        password_hash: str,
+        role: str,
+        agency: Optional[str] = None,
+        district: Optional[str] = None,
+        is_active: bool = True,
+        failed_attempts: int = 0,
+        locked_until: Optional[Any] = None,
+        cur: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """
+        Persists a new application user preserving the caller-supplied ID and Argon2id hash.
+        Optionally preserves failed_attempts and locked_until without extending or clearing locks.
+        Never returns or logs password_hash. Enforces case-insensitive username uniqueness.
+        """
+        uid = AuthUserRepository._validate_user_id(user_id)
+        uname = AuthUserRepository._validate_username(username)
+        if not isinstance(password_hash, str) or not password_hash.strip():
+            raise ValueError("password_hash must be a non-empty string.")
+        norm_role = AuthUserRepository._validate_role(role)
+        norm_failed_attempts = AuthUserRepository._validate_failed_attempts(failed_attempts)
+        norm_locked_until = AuthUserRepository._validate_locked_until(locked_until)
+        now_ts = datetime.now(timezone.utc)
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            uname_low = uname.lower()
+            with _local_store_lock:
+                if uid in _local_app_users:
+                    raise ValueError(f"User ID '{uid}' already exists.")
+                for rec in _local_app_users.values():
+                    if str(rec.get("username", "")).strip().lower() == uname_low:
+                        raise ValueError(f"Username '{uname}' already exists.")
+                stored = {
+                    "id": uid,
+                    "username": uname,
+                    "password_hash": password_hash,
+                    "role": norm_role,
+                    "agency": agency,
+                    "district": district,
+                    "is_active": bool(is_active),
+                    "failed_attempts": norm_failed_attempts,
+                    "locked_until": norm_locked_until.isoformat() if norm_locked_until is not None else None,
+                    "created_at": now_ts.isoformat(),
+                    "updated_at": now_ts.isoformat(),
+                }
+                _local_app_users[uid] = stored
+                return AuthUserRepository._row_to_user_dict(stored, include_password_hash=False)
+
+        sql = f"""
+        INSERT INTO public.app_users (
+            id, username, password_hash, role, agency, district,
+            is_active, failed_attempts, locked_until, created_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING {AuthUserRepository._SAFE_COLUMNS};
+        """
+        params = (
+            uid,
+            uname,
+            password_hash,
+            norm_role,
+            agency,
+            district,
+            bool(is_active),
+            norm_failed_attempts,
+            norm_locked_until,
+            now_ts,
+            now_ts,
+        )
+
+        def _execute(c: Any) -> Dict[str, Any]:
+            c.execute(sql, params)
+            row = c.fetchone()
+            return AuthUserRepository._row_to_user_dict(row, include_password_hash=False)
+
+        if cur is not None:
+            sp_name = "sp_auth_user_create"
+            cur.execute(f"SAVEPOINT {sp_name};")
+            try:
+                result = _execute(cur)
+                cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+                return result
+            except Exception as exc:
+                try:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                    cur.execute(f"RELEASE SAVEPOINT {sp_name};")
+                except Exception:
+                    pass
+                if _is_app_user_unique_violation(exc):
+                    raise ValueError(f"Duplicate user ID or username for '{uname}': {exc}") from exc
+                raise
+
+        try:
+            with get_db_cursor(commit=True) as c:
+                return _execute(c)
+        except Exception as exc:
+            if _is_app_user_unique_violation(exc):
+                raise ValueError(f"Duplicate user ID or username for '{uname}': {exc}") from exc
+            raise
+
+    @staticmethod
+    def list_users(
+        limit: int = 100,
+        offset: int = 0,
+        cur: Optional[Any] = None
+    ) -> List[Dict[str, Any]]:
+        """Lists application users ordered by username without password hashes."""
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be >= 1 and offset must be >= 0.")
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                sorted_users = sorted(
+                    _local_app_users.values(),
+                    key=lambda u: str(u.get("username", "")).lower(),
+                )
+                return [
+                    AuthUserRepository._row_to_user_dict(u, include_password_hash=False)
+                    for u in sorted_users[offset:offset + limit]
+                ]
+
+        sql = f"""
+        SELECT {AuthUserRepository._SAFE_COLUMNS}
+        FROM public.app_users
+        ORDER BY LOWER(username) ASC, username ASC
+        LIMIT %s OFFSET %s;
+        """
+
+        def _execute(c: Any) -> List[Dict[str, Any]]:
+            c.execute(sql, (int(limit), int(offset)))
+            rows = c.fetchall() or []
+            return [
+                AuthUserRepository._row_to_user_dict(r, include_password_hash=False)
+                for r in rows
+            ]
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=False) as c:
+            return _execute(c)
+
+    @staticmethod
+    def set_active_status(
+        user_id: str,
+        is_active: bool,
+        cur: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Activates or deactivates an application user, returning safe metadata or None if missing."""
+        uid = AuthUserRepository._validate_user_id(user_id)
+        now_ts = datetime.now(timezone.utc)
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                rec = _local_app_users.get(uid)
+                if not rec:
+                    return None
+                rec["is_active"] = bool(is_active)
+                rec["updated_at"] = now_ts.isoformat()
+                return AuthUserRepository._row_to_user_dict(rec, include_password_hash=False)
+
+        sql = f"""
+        UPDATE public.app_users
+        SET is_active = %s,
+            updated_at = %s
+        WHERE id = %s
+        RETURNING {AuthUserRepository._SAFE_COLUMNS};
+        """
+
+        def _execute(c: Any) -> Optional[Dict[str, Any]]:
+            c.execute(sql, (bool(is_active), now_ts, uid))
+            row = c.fetchone()
+            if not row:
+                return None
+            return AuthUserRepository._row_to_user_dict(row, include_password_hash=False)
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def record_failed_login(
+        user_id: str,
+        max_attempts: int = 5,
+        lockout_minutes: int = 15,
+        now_ts: Optional[datetime] = None,
+        cur: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Atomically increments failed_attempts and sets locked_until once max_attempts is reached.
+        Resets expired lockout counters before incrementing cleanly in one atomic SQL statement.
+        """
+        uid = AuthUserRepository._validate_user_id(user_id)
+        if max_attempts < 1 or lockout_minutes < 1:
+            raise ValueError("max_attempts and lockout_minutes must be >= 1.")
+        ref_ts = _normalize_utc_ts(now_ts)
+        lock_expiry = ref_ts + timedelta(minutes=int(lockout_minutes))
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                rec = _local_app_users.get(uid)
+                if not rec:
+                    return None
+                cur_locked = _parse_optional_ts(rec.get("locked_until"))
+                if cur_locked is not None and cur_locked <= ref_ts:
+                    next_attempts = 1
+                else:
+                    next_attempts = int(rec.get("failed_attempts", 0)) + 1
+
+                if cur_locked is not None and cur_locked > ref_ts:
+                    next_lock = cur_locked
+                elif next_attempts >= max_attempts:
+                    next_lock = lock_expiry
+                else:
+                    next_lock = None
+
+                rec["failed_attempts"] = next_attempts
+                rec["locked_until"] = next_lock.isoformat() if next_lock is not None else None
+                rec["updated_at"] = ref_ts.isoformat()
+                return AuthUserRepository._row_to_user_dict(rec, include_password_hash=False)
+
+        sql = f"""
+        UPDATE public.app_users
+        SET failed_attempts = CASE
+                WHEN locked_until IS NOT NULL AND locked_until <= %s THEN 1
+                ELSE failed_attempts + 1
+            END,
+            locked_until = CASE
+                WHEN locked_until IS NOT NULL AND locked_until > %s THEN locked_until
+                WHEN (
+                    CASE
+                        WHEN locked_until IS NOT NULL AND locked_until <= %s THEN 1
+                        ELSE failed_attempts + 1
+                    END
+                ) >= %s THEN %s
+                ELSE NULL
+            END,
+            updated_at = %s
+        WHERE id = %s
+        RETURNING {AuthUserRepository._SAFE_COLUMNS};
+        """
+        params = (
+            ref_ts,
+            ref_ts,
+            ref_ts,
+            int(max_attempts),
+            lock_expiry,
+            ref_ts,
+            uid,
+        )
+
+        def _execute(c: Any) -> Optional[Dict[str, Any]]:
+            c.execute(sql, params)
+            row = c.fetchone()
+            if not row:
+                return None
+            return AuthUserRepository._row_to_user_dict(row, include_password_hash=False)
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def reset_login_state(
+        user_id: str,
+        now_ts: Optional[datetime] = None,
+        cur: Optional[Any] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically resets failed_attempts and locked_until after successful authentication."""
+        uid = AuthUserRepository._validate_user_id(user_id)
+        ref_ts = _normalize_utc_ts(now_ts)
+
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                rec = _local_app_users.get(uid)
+                if not rec:
+                    return None
+                rec["failed_attempts"] = 0
+                rec["locked_until"] = None
+                rec["updated_at"] = ref_ts.isoformat()
+                return AuthUserRepository._row_to_user_dict(rec, include_password_hash=False)
+
+        sql = f"""
+        UPDATE public.app_users
+        SET failed_attempts = 0,
+            locked_until = NULL,
+            updated_at = %s
+        WHERE id = %s
+        RETURNING {AuthUserRepository._SAFE_COLUMNS};
+        """
+
+        def _execute(c: Any) -> Optional[Dict[str, Any]]:
+            c.execute(sql, (ref_ts, uid))
+            row = c.fetchone()
+            if not row:
+                return None
+            return AuthUserRepository._row_to_user_dict(row, include_password_hash=False)
+
+        if cur is not None:
+            return _execute(cur)
+
+        with get_db_cursor(commit=True) as c:
+            return _execute(c)
+
+    @staticmethod
+    def check_import_conflicts(
+        source_users: List[Dict[str, Any]],
+        cur: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        """
+        Non-destructive pre-flight conflict analyzer for migrating user records into public.app_users.
+        Never inserts, updates, merges, or returns password_hash values.
+        """
+        if not is_postgres_enabled():
+            verify_repository_fallback_allowed()
+            with _local_store_lock:
+                existing_rows = [dict(r) for r in _local_app_users.values()]
+        else:
+            def _fetch_existing(c: Any) -> List[Dict[str, Any]]:
+                c.execute(
+                    """
+                    SELECT id, username, password_hash, role, agency, district, is_active
+                    FROM public.app_users;
+                    """
+                )
+                return list(c.fetchall() or [])
+
+            if cur is not None:
+                existing_rows = _fetch_existing(cur)
+            else:
+                with get_db_cursor(commit=False) as c:
+                    existing_rows = _fetch_existing(c)
+
+        by_target_id: Dict[str, Dict[str, Any]] = {}
+        by_target_uname: Dict[str, Dict[str, Any]] = {}
+        for row in existing_rows:
+            tid = str(row["id"]).strip()
+            tuname_low = str(row["username"]).strip().lower()
+            by_target_id[tid] = row
+            by_target_uname[tuname_low] = row
+
+        seen_source_ids: Dict[str, int] = {}
+        seen_source_unames: Dict[str, int] = {}
+
+        ready_to_insert: List[Dict[str, Any]] = []
+        already_imported: List[Dict[str, Any]] = []
+        conflicts: List[Dict[str, Any]] = []
+
+        for idx, src in enumerate(source_users):
+            raw_id = src.get("id")
+            raw_uname = src.get("username")
+            raw_hash = src.get("password_hash")
+            raw_role = src.get("role")
+
+            if (
+                not isinstance(raw_id, str) or not raw_id.strip()
+                or not isinstance(raw_uname, str) or not raw_uname.strip()
+                or not isinstance(raw_hash, str) or not raw_hash.strip()
+                or not isinstance(raw_role, str) or raw_role.strip().lower() not in APP_USER_VALID_ROLES
+            ):
+                conflicts.append({
+                    "conflict_type": "INVALID_SOURCE_RECORD",
+                    "source_index": idx,
+                    "source_id": str(raw_id) if raw_id is not None else None,
+                    "source_username": str(raw_uname) if raw_uname is not None else None,
+                    "target_id": None,
+                    "target_username": None,
+                    "detail": "Missing or invalid id, username, password_hash, or role.",
+                })
+                continue
+
+            sid = raw_id.strip()
+            suname = raw_uname.strip()
+            suname_low = suname.lower()
+            srole = raw_role.strip().lower()
+            sactive = bool(src.get("is_active", True))
+
+            if sid in seen_source_ids:
+                conflicts.append({
+                    "conflict_type": "SOURCE_DUPLICATE_ID",
+                    "source_index": idx,
+                    "source_id": sid,
+                    "source_username": suname,
+                    "target_id": None,
+                    "target_username": None,
+                    "detail": f"Duplicate source user id also seen at index {seen_source_ids[sid]}.",
+                })
+                continue
+
+            if suname_low in seen_source_unames:
+                conflicts.append({
+                    "conflict_type": "SOURCE_CASE_COLLISION",
+                    "source_index": idx,
+                    "source_id": sid,
+                    "source_username": suname,
+                    "target_id": None,
+                    "target_username": None,
+                    "detail": f"Case-insensitive duplicate username also seen at index {seen_source_unames[suname_low]}.",
+                })
+                continue
+
+            seen_source_ids[sid] = idx
+            seen_source_unames[suname_low] = idx
+
+            id_match = by_target_id.get(sid)
+            uname_match = by_target_uname.get(suname_low)
+
+            if id_match is not None and uname_match is not None and str(uname_match["id"]).strip() != sid:
+                conflicts.append({
+                    "conflict_type": "ID_AND_USERNAME_COLLISION",
+                    "source_index": idx,
+                    "source_id": sid,
+                    "source_username": suname,
+                    "target_id": str(id_match["id"]),
+                    "target_username": str(id_match["username"]),
+                    "conflicting_username_target_id": str(uname_match["id"]),
+                    "conflicting_username_target_username": str(uname_match["username"]),
+                    "detail": (
+                        "Target already has this id mapped to a different username "
+                        "AND already has this username (case-insensitive) mapped to a different id."
+                    ),
+                })
+                continue
+
+            if id_match is not None and uname_match is None:
+                conflicts.append({
+                    "conflict_type": "ID_COLLISION",
+                    "source_index": idx,
+                    "source_id": sid,
+                    "source_username": suname,
+                    "target_id": str(id_match["id"]),
+                    "target_username": str(id_match["username"]),
+                    "detail": "Target already has this id mapped to a different username.",
+                })
+                continue
+
+            if uname_match is not None and str(uname_match["id"]).strip() != sid:
+                conflicts.append({
+                    "conflict_type": "USERNAME_ID_MISMATCH",
+                    "source_index": idx,
+                    "source_id": sid,
+                    "source_username": suname,
+                    "target_id": str(uname_match["id"]),
+                    "target_username": str(uname_match["username"]),
+                    "detail": "Target already has this username (case-insensitive) mapped to a different id.",
+                })
+                continue
+
+            if id_match is not None:
+                # Same ID and same case-insensitive username in target
+                if str(id_match.get("password_hash") or "") != raw_hash:
+                    conflicts.append({
+                        "conflict_type": "PASSWORD_HASH_CONFLICT",
+                        "source_index": idx,
+                        "source_id": sid,
+                        "source_username": suname,
+                        "target_id": str(id_match["id"]),
+                        "target_username": str(id_match["username"]),
+                        "detail": "Matching id and username exist in target with a different password_hash; overwrite forbidden.",
+                    })
+                    continue
+
+                def _norm_opt_text(val: Any) -> Optional[str]:
+                    if val is None:
+                        return None
+                    text = str(val).strip()
+                    return text or None
+
+                if (
+                    str(id_match.get("role", "")).strip().lower() != srole
+                    or _norm_opt_text(id_match.get("agency")) != _norm_opt_text(src.get("agency"))
+                    or _norm_opt_text(id_match.get("district")) != _norm_opt_text(src.get("district"))
+                    or bool(id_match.get("is_active", True)) != sactive
+                ):
+                    conflicts.append({
+                        "conflict_type": "METADATA_CONFLICT",
+                        "source_index": idx,
+                        "source_id": sid,
+                        "source_username": suname,
+                        "target_id": str(id_match["id"]),
+                        "target_username": str(id_match["username"]),
+                        "detail": "Matching id and username exist in target with different role, agency, district, or active status.",
+                    })
+                    continue
+
+                already_imported.append({"id": sid, "username": suname})
+                continue
+
+            ready_to_insert.append({
+                "id": sid,
+                "username": suname,
+                "role": srole,
+                "agency": src.get("agency"),
+                "district": src.get("district"),
+                "is_active": sactive,
+            })
+
+        return {
+            "ready_to_insert": ready_to_insert,
+            "already_imported": already_imported,
+            "conflicts": conflicts,
+            "has_conflicts": len(conflicts) > 0,
+            "summary": {
+                "total_source": len(source_users),
+                "ready_count": len(ready_to_insert),
+                "already_imported_count": len(already_imported),
+                "conflict_count": len(conflicts),
+            },
+        }

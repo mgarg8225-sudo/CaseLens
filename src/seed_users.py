@@ -24,6 +24,7 @@ from src.auth import (
     load_env_file,
     get_secret,
     is_production_mode,
+    _ensure_duckdb_auth_allowed,
     VALID_ROLES
 )
 
@@ -95,6 +96,79 @@ DEMO_USERS_CONFIG = [
 ]
 
 
+def _is_duplicate_seed_error(exc: ValueError) -> bool:
+    """Returns True only for AuthUserRepository.create_user() unique-violation ValueErrors."""
+    return str(exc).lower().startswith("duplicate user id or username for ")
+
+
+def _norm_opt_meta(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
+def _recover_raced_pg_init_user(
+    repo_cls: Any,
+    *,
+    username: str,
+    expected_role: str,
+    check_metadata: bool = False,
+    expected_agency: Optional[str] = None,
+    expected_district: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Re-queries PostgreSQL after a concurrent 23505 create_user race in init_demo_users()
+    or seed_demo_users() and accepts the record only when identity and attributes match.
+    """
+    raced = repo_cls.get_by_username(username, include_password_hash=False)
+    if not raced:
+        return None
+    if str(raced.get("username", "")).strip().lower() != username.strip().lower():
+        return None
+    if str(raced.get("role", "")).strip().lower() != expected_role.strip().lower():
+        return None
+    if check_metadata:
+        if _norm_opt_meta(raced.get("agency")) != _norm_opt_meta(expected_agency):
+            return None
+        if _norm_opt_meta(raced.get("district")) != _norm_opt_meta(expected_district):
+            return None
+    return raced
+
+
+def _recover_raced_pg_judge_user(
+    repo_cls: Any,
+    *,
+    judge_id: str,
+    username: str,
+    expected_role: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Re-queries PostgreSQL by both ID and username after a concurrent 23505 race in
+    seed_judge_users() and accepts only if both lookups identify the exact judge account.
+    """
+    by_id = repo_cls.get_by_id(judge_id, include_password_hash=False)
+    by_name = repo_cls.get_by_username(username, include_password_hash=False)
+    if not by_id or not by_name:
+        return None
+
+    id_by_id = str(by_id.get("id", "")).strip()
+    id_by_name = str(by_name.get("id", "")).strip()
+    if id_by_id != judge_id or id_by_name != judge_id or id_by_id != id_by_name:
+        return None
+
+    expected_uname = username.strip().lower()
+    expected_role_norm = expected_role.strip().lower()
+    for rec in (by_id, by_name):
+        if str(rec.get("username", "")).strip().lower() != expected_uname:
+            return None
+        if str(rec.get("role", "")).strip().lower() != expected_role_norm:
+            return None
+        if rec.get("agency") != "judge":
+            return None
+    return by_id
+
+
 def generate_secure_random_password(length: int = 14) -> str:
     """Generates a cryptographically strong random password meeting all complexity rules."""
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
@@ -114,15 +188,25 @@ def seed_demo_users(
     only_if_missing: bool = False
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Creates or updates the 9 demo users with random passwords.
-    In production mode, only_if_missing is strictly enforced and print_output is disabled.
+    Creates or reconciles the 9 demo users with random passwords.
+    - When PostgreSQL is enabled, uses AuthUserRepository exclusively, preserves all existing
+      accounts/hashes/IDs/roles, and reports any identity conflicts safely.
+    - In production mode, only_if_missing is strictly enforced and print_output is disabled.
     """
-    if is_production_mode():
+    from src.database import is_postgres_enabled, is_production_or_staging
+
+    is_prod = is_production_mode() or is_production_or_staging()
+    if is_prod:
         only_if_missing = True
         print_output = False
 
-    conn = get_db(db_path)
-    init_auth_db(conn)
+    use_pg = is_postgres_enabled()
+    if use_pg:
+        from src.repository import AuthUserRepository
+    else:
+        _ensure_duckdb_auth_allowed(db_path)
+        conn = get_db(db_path)
+        init_auth_db(conn)
 
     credentials = {}
 
@@ -131,6 +215,83 @@ def seed_demo_users(
         role = cfg["role"]
         agency = cfg["agency"]
         district = cfg["district"]
+
+        if use_pg:
+            existing = AuthUserRepository.get_by_username(username, include_password_hash=False)
+            if existing:
+                if str(existing.get("role", "")).strip().lower() != role:
+                    logger.error(
+                        "Demo seed conflict for username '%s': existing role '%s' conflicts with '%s'.",
+                        username,
+                        existing.get("role"),
+                        role,
+                    )
+                    raise RuntimeError(
+                        f"Seed conflict for user '{username}': existing role conflicts with expected '{role}'."
+                    )
+                credentials[username] = {
+                    "id": existing["id"],
+                    "username": existing["username"],
+                    "password": "[REDACTED]",
+                    "role": existing["role"],
+                    "agency": existing.get("agency"),
+                    "district": existing.get("district"),
+                    "description": cfg["description"],
+                }
+                continue
+
+            password = generate_secure_random_password(14)
+            pw_hash = hash_password(password)
+            user_id = str(secrets.token_hex(16))
+            try:
+                created = AuthUserRepository.create_user(
+                    user_id=user_id,
+                    username=username,
+                    password_hash=pw_hash,
+                    role=role,
+                    agency=agency,
+                    district=district,
+                    is_active=True,
+                )
+            except ValueError as exc:
+                if not _is_duplicate_seed_error(exc):
+                    raise
+                raced = _recover_raced_pg_init_user(
+                    AuthUserRepository,
+                    username=username,
+                    expected_role=role,
+                    check_metadata=True,
+                    expected_agency=agency,
+                    expected_district=district,
+                )
+                if raced is not None:
+                    logger.info(
+                        "Concurrent demo seed detected for '%s'; accepting matching PostgreSQL account.",
+                        username,
+                    )
+                    credentials[username] = {
+                        "id": raced["id"],
+                        "username": raced["username"],
+                        "password": "[REDACTED]",
+                        "role": raced["role"],
+                        "agency": raced.get("agency"),
+                        "district": raced.get("district"),
+                        "description": cfg["description"],
+                    }
+                    continue
+                logger.error("Demo seed conflict creating '%s': %s", username, type(exc).__name__)
+                raise RuntimeError(f"Seed conflict while provisioning '{username}'.") from exc
+
+            credentials[username] = {
+                "id": created["id"],
+                "username": created["username"],
+                "password": password if not is_prod else "[REDACTED]",
+                "role": created["role"],
+                "agency": created.get("agency"),
+                "district": created.get("district"),
+                "description": cfg["description"],
+            }
+            continue
 
         existing = get_user_by_username(username, db_path=db_path)
         if only_if_missing and existing:
@@ -179,7 +340,7 @@ def seed_demo_users(
             "description": cfg["description"]
         }
 
-    if print_output and not is_production_mode():
+    if print_output and not is_prod:
         print("\n" + "=" * 90)
         print("CASELENS - PHASE A DEMO USER SEEDING")
         print("Passwords secured in memory. Never logged or saved to disk.")
@@ -214,14 +375,21 @@ def init_demo_users(
     - In production mode on fresh DB: ADMIN_PASSWORD or INITIAL_ADMIN_PASSWORD is required with >= 8 chars.
       If missing, raises a RuntimeError that fails startup without leaking secrets.
     """
-    is_prod = is_production_mode()
+    from src.database import is_postgres_enabled, is_production_or_staging
+
+    is_prod = is_production_mode() or is_production_or_staging()
     if is_prod:
         only_if_missing = True
         print_output = False
 
     load_env_file()
-    conn = get_db(db_path)
-    init_auth_db(conn)
+    use_pg = is_postgres_enabled()
+    if use_pg:
+        from src.repository import AuthUserRepository
+    else:
+        _ensure_duckdb_auth_allowed(db_path)
+        conn = get_db(db_path)
+        init_auth_db(conn)
 
     demo_configs = [
         {
@@ -254,16 +422,38 @@ def init_demo_users(
         username = cfg["username"]
         role = cfg["role"]
 
-        existing = get_user_by_username(username, db_path=db_path)
-        if only_if_missing and existing:
-            credentials[username] = {
-                "id": existing["id"],
-                "username": username,
-                "password": "[REDACTED]",
-                "role": existing["role"],
-                "description": cfg["description"]
-            }
-            continue
+        if use_pg:
+            existing = AuthUserRepository.get_by_username(username, include_password_hash=False)
+            if existing:
+                if str(existing.get("role", "")).strip().lower() != role:
+                    logger.error(
+                        "Init conflict for username '%s': existing role '%s' conflicts with '%s'.",
+                        username,
+                        existing.get("role"),
+                        role,
+                    )
+                    raise RuntimeError(
+                        f"Seed conflict for user '{username}': existing role conflicts with expected '{role}'."
+                    )
+                credentials[username] = {
+                    "id": existing["id"],
+                    "username": existing["username"],
+                    "password": "[REDACTED]",
+                    "role": existing["role"],
+                    "description": cfg["description"]
+                }
+                continue
+        else:
+            existing = get_user_by_username(username, db_path=db_path)
+            if only_if_missing and existing:
+                credentials[username] = {
+                    "id": existing["id"],
+                    "username": username,
+                    "password": "[REDACTED]",
+                    "role": existing["role"],
+                    "description": cfg["description"]
+                }
+                continue
 
         env_vars_to_check = cfg["prod_env_vars"] if is_prod else cfg["dev_env_vars"]
 
@@ -297,7 +487,43 @@ def init_demo_users(
             raise ValueError(f"Password for user '{username}' must be at least 8 characters long.")
 
         pw_hash = hash_password(pwd)
-        if existing:
+        if use_pg:
+            user_id = str(secrets.token_hex(16))
+            try:
+                created = AuthUserRepository.create_user(
+                    user_id=user_id,
+                    username=username,
+                    password_hash=pw_hash,
+                    role=role,
+                    agency=None,
+                    district=None,
+                    is_active=True,
+                )
+            except ValueError as exc:
+                if not _is_duplicate_seed_error(exc):
+                    raise
+                raced = _recover_raced_pg_init_user(
+                    AuthUserRepository,
+                    username=username,
+                    expected_role=role,
+                )
+                if raced is not None:
+                    logger.info(
+                        "Concurrent init detected for '%s'; accepting matching PostgreSQL account.",
+                        username,
+                    )
+                    credentials[username] = {
+                        "id": raced["id"],
+                        "username": raced["username"],
+                        "password": "[REDACTED]",
+                        "role": raced["role"],
+                        "description": cfg["description"],
+                    }
+                    continue
+                logger.error("Init conflict provisioning '%s': %s", username, type(exc).__name__)
+                raise RuntimeError(f"Seed conflict while provisioning '{username}'.") from exc
+            user_id = created["id"]
+        elif existing:
             conn.execute(
                 """
                 UPDATE users
@@ -349,13 +575,20 @@ def seed_judge_users(db_path: Optional[str] = None) -> Dict[str, Dict[str, Any]]
     Guarantees:
     - Only seeded if BOTH username and password env vars are set and non-empty.
     - If variables are absent or empty, any previously seeded judge user is removed/deactivated,
-      preventing login after the next restart.
+      preventing login after the next restart without affecting non-judge/custom users.
     - Judge users are strictly assigned "viewer" or "analyst" roles (NEVER "admin").
     - Password hashing uses standard Argon2id.
     - Passwords and hashes are never printed or logged.
     """
-    conn = get_db(db_path)
-    init_auth_db(conn)
+    from src.database import is_postgres_enabled
+
+    use_pg = is_postgres_enabled()
+    if use_pg:
+        from src.repository import AuthUserRepository
+    else:
+        _ensure_duckdb_auth_allowed(db_path)
+        conn = get_db(db_path)
+        init_auth_db(conn)
 
     judge_configs = [
         {
@@ -401,9 +634,85 @@ def seed_judge_users(db_path: Optional[str] = None) -> Dict[str, Dict[str, Any]]
 
             pw_hash = hash_password(p_val)
 
-            # Check if judge user already exists by judge_id or username
-            existing_by_id = conn.execute("SELECT id, username FROM users WHERE id = ?", [judge_id]).fetchall()
-            existing_by_name = conn.execute("SELECT id, username FROM users WHERE LOWER(username) = LOWER(?)", [u_val]).fetchall()
+            if use_pg:
+                existing_by_id = AuthUserRepository.get_by_id(judge_id, include_password_hash=False)
+                existing_by_name = AuthUserRepository.get_by_username(u_val, include_password_hash=False)
+
+                if existing_by_name is not None and existing_by_name["id"] != judge_id:
+                    logger.error(
+                        "Judge seed conflict: username '%s' already belongs to account '%s'.",
+                        u_val,
+                        existing_by_name["id"],
+                    )
+                    raise RuntimeError(
+                        f"Judge seed conflict: username '{u_val}' conflicts with existing account."
+                    )
+
+                seeded_id = judge_id
+                seeded_username = u_val
+                seeded_role = role
+                if existing_by_id is not None:
+                    id_uname = str(existing_by_id.get("username", "")).strip().lower()
+                    id_role = str(existing_by_id.get("role", "")).strip().lower()
+                    id_agency = existing_by_id.get("agency")
+                    if id_uname != u_val.lower() or id_role != role or id_agency != "judge":
+                        logger.error(
+                            "Judge seed conflict: account '%s' has conflicting identity/role/agency.",
+                            judge_id,
+                        )
+                        raise RuntimeError(
+                            f"Judge seed conflict: account '{judge_id}' conflicts with configured judge user."
+                        )
+                    if not existing_by_id.get("is_active", False):
+                        AuthUserRepository.set_active_status(judge_id, True)
+                else:
+                    try:
+                        AuthUserRepository.create_user(
+                            user_id=judge_id,
+                            username=u_val,
+                            password_hash=pw_hash,
+                            role=role,
+                            agency="judge",
+                            district=None,
+                            is_active=True,
+                        )
+                    except ValueError as exc:
+                        if not _is_duplicate_seed_error(exc):
+                            raise
+                        raced = _recover_raced_pg_judge_user(
+                            AuthUserRepository,
+                            judge_id=judge_id,
+                            username=u_val,
+                            expected_role=role,
+                        )
+                        if raced is None:
+                            logger.error("Judge seed conflict creating '%s': %s", judge_id, type(exc).__name__)
+                            raise RuntimeError(f"Judge seed conflict for '{judge_id}'.") from exc
+                        logger.info(
+                            "Judge user '%s' ('%s') already created concurrently; accepting existing account.",
+                            judge_id,
+                            u_val,
+                        )
+                        seeded_id = raced["id"]
+                        seeded_username = raced["username"]
+                        seeded_role = raced["role"]
+
+                credentials[u_val] = {
+                    "id": seeded_id,
+                    "username": seeded_username,
+                    "password": "[REDACTED]",
+                    "role": seeded_role,
+                    "description": cfg["description"],
+                }
+                continue
+
+            # DuckDB fallback: check if judge user already exists by judge_id or username
+            existing_by_id = conn.execute("SELECT id, username, role, agency FROM users WHERE id = ?", [judge_id]).fetchall()
+            existing_by_name = conn.execute("SELECT id, username, role, agency FROM users WHERE LOWER(username) = LOWER(?)", [u_val]).fetchall()
+
+            if existing_by_name and existing_by_name[0][0] != judge_id and existing_by_name[0][3] != "judge":
+                logger.error("Judge seed conflict: username '%s' belongs to a non-judge account.", u_val)
+                raise RuntimeError(f"Judge seed conflict: username '{u_val}' conflicts with existing account.")
 
             if existing_by_id:
                 conn.execute(
@@ -442,11 +751,21 @@ def seed_judge_users(db_path: Optional[str] = None) -> Dict[str, Dict[str, Any]]
                 "description": cfg["description"]
             }
         else:
-            # Variables are absent or removed: remove previously seeded judge user
-            conn.execute(
-                "DELETE FROM users WHERE id = ? OR (agency = 'judge' AND role = ?)",
-                [judge_id, role]
-            )
+            # Variables are absent or removed: disable/remove ONLY identified judge accounts
+            if use_pg:
+                existing_judge = AuthUserRepository.get_by_id(judge_id, include_password_hash=False)
+                if (
+                    existing_judge is not None
+                    and existing_judge.get("agency") == "judge"
+                    and str(existing_judge.get("role", "")).strip().lower() == role
+                    and existing_judge.get("is_active", False)
+                ):
+                    AuthUserRepository.set_active_status(judge_id, False)
+            else:
+                conn.execute(
+                    "DELETE FROM users WHERE (id = ? AND COALESCE(agency, 'judge') = 'judge') OR (agency = 'judge' AND role = ?)",
+                    [judge_id, role]
+                )
 
     return credentials
 

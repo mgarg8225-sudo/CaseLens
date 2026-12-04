@@ -17,17 +17,28 @@ import pytest
 from starlette.testclient import TestClient
 
 from src.api import create_app, DATA_STORE, Role
+from src.auth import create_access_token
 from src.upload_analysis import build_dashboard_bundle_from_analysis
 from app.dashboard import compute_dashboard_kpis
 
 
 @pytest.fixture(scope="module")
 def api_client():
-    """Initializes the FastAPI TestClient on primary data repository."""
-    app = create_app(data_dir="data")
-    DATA_STORE.budget_tracker.reset()
-    client = TestClient(app)
-    yield client
+    """Initializes the FastAPI TestClient on primary data repository with isolated JWT secret."""
+    mp = pytest.MonkeyPatch()
+    mp.setenv("JWT_SECRET_KEY", "viewer-dataset-access-test-jwt-secret-key-32b!!")
+    try:
+        app = create_app(data_dir="data")
+        DATA_STORE.budget_tracker.reset()
+        client = TestClient(app)
+        yield client
+    finally:
+        mp.undo()
+
+
+def _jwt_headers(user_id: str, role: str) -> dict:
+    token = create_access_token(user_id=user_id, username=user_id, role=role)
+    return {"Authorization": f"Bearer {token}"}
 
 
 ANALYST_HEADERS = {"X-API-Key": "analyst-key-leaky-2026"}
@@ -45,10 +56,11 @@ def test_empty_state_when_no_dataset_analyzed(api_client):
     - When an Analyst clears their active dataset, the Analyst's active view is empty.
     - When no approved published dataset is available, Viewers independently receive an 'empty' status.
     """
-    # 1. Analyst clears their active selection
-    clear_resp = api_client.delete("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    # 1. Analyst clears their active selection via individual JWT
+    analyst_jwt = _jwt_headers("jwt_analyst_empty_state", "analyst")
+    clear_resp = api_client.delete("/api/v1/datasets/active", headers=analyst_jwt)
     assert clear_resp.status_code == 200
-    an_active = api_client.get("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    an_active = api_client.get("/api/v1/datasets/active", headers=analyst_jwt)
     assert an_active.status_code == 200
     assert an_active.json()["status"] == "empty"
     assert an_active.json()["dataset_id"] is None
@@ -82,8 +94,9 @@ def test_empty_state_when_no_dataset_analyzed(api_client):
 
 def test_analyst_analyzes_sample_and_viewer_accesses_it(api_client):
     """Verifies that when Analyst runs sample analysis, an authorized Viewer can retrieve approved aggregate results."""
-    # 1. Analyst triggers benchmark sample analysis
-    analyst_run = api_client.post("/api/v1/analyze/sample?limit=500", headers=ANALYST_HEADERS)
+    # 1. Analyst triggers benchmark sample analysis via individual JWT
+    analyst_jwt = _jwt_headers("jwt_analyst_sample", "analyst")
+    analyst_run = api_client.post("/api/v1/analyze/sample?limit=500", headers=analyst_jwt)
     assert analyst_run.status_code == 200
     analyst_res = analyst_run.json()
     assert "summary_kpis" in analyst_res
@@ -117,22 +130,24 @@ def test_analyst_analyzes_sample_and_viewer_accesses_it(api_client):
 
 def test_viewer_cannot_mutate_or_delete_backend_dataset(api_client):
     """Verifies that Viewers receive 403 Forbidden on POST and DELETE /api/v1/datasets/active."""
-    # Viewer tries to switch active dataset
-    switch_resp = api_client.post(
-        "/api/v1/datasets/active",
-        json={"dataset_id": "sample"},
-        headers=VIEWER_HEADERS
-    )
-    assert switch_resp.status_code == 403
-    assert "Forbidden" in switch_resp.json()["detail"]
+    viewer_jwt = _jwt_headers("jwt_viewer_rbac", "viewer")
+    for hdrs in (VIEWER_HEADERS, viewer_jwt):
+        # Viewer tries to switch active dataset
+        switch_resp = api_client.post(
+            "/api/v1/datasets/active",
+            json={"dataset_id": "sample"},
+            headers=hdrs
+        )
+        assert switch_resp.status_code == 403
+        assert "Forbidden" in switch_resp.json()["detail"]
 
-    # Viewer tries to clear active dataset
-    clear_resp = api_client.delete(
-        "/api/v1/datasets/active",
-        headers=VIEWER_HEADERS
-    )
-    assert clear_resp.status_code == 403
-    assert "Forbidden" in clear_resp.json()["detail"]
+        # Viewer tries to clear active dataset
+        clear_resp = api_client.delete(
+            "/api/v1/datasets/active",
+            headers=hdrs
+        )
+        assert clear_resp.status_code == 403
+        assert "Forbidden" in clear_resp.json()["detail"]
 
 
 def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
@@ -142,27 +157,30 @@ def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
     - Admin clears their active dataset -> Admin gets empty state.
     - Clearing Admin's active selection does NOT unpublish datasets or clear the Viewer's access.
     """
-    # 1. Analyst switches active dataset
+    analyst_jwt = _jwt_headers("jwt_analyst_iso", "analyst")
+    admin_jwt = _jwt_headers("jwt_admin_iso", "admin")
+
+    # 1. Analyst switches active dataset via JWT
     switch_resp = api_client.post(
         "/api/v1/datasets/active",
         json={"dataset_id": "sample"},
-        headers=ANALYST_HEADERS
+        headers=analyst_jwt
     )
     assert switch_resp.status_code == 200
     assert switch_resp.json()["status"] == "success"
-    an_resp = api_client.get("/api/v1/datasets/active", headers=ANALYST_HEADERS)
+    an_resp = api_client.get("/api/v1/datasets/active", headers=analyst_jwt)
     assert an_resp.json()["dataset_id"] == "sample"
 
-    # 2. Admin clears active dataset
+    # 2. Admin clears active dataset via JWT
     clear_resp = api_client.delete(
         "/api/v1/datasets/active",
-        headers=ADMIN_HEADERS
+        headers=admin_jwt
     )
     assert clear_resp.status_code == 200
     assert clear_resp.json()["status"] == "success"
 
     # Admin's own view is now empty
-    adm_resp = api_client.get("/api/v1/datasets/active", headers=ADMIN_HEADERS)
+    adm_resp = api_client.get("/api/v1/datasets/active", headers=admin_jwt)
     assert adm_resp.json()["status"] == "empty"
     assert adm_resp.json()["dataset_id"] is None
 
@@ -180,8 +198,9 @@ def test_analyst_and_admin_can_switch_and_clear_dataset(api_client):
 
 def test_viewer_endpoints_zero_pii_guarantee(api_client):
     """Verifies that no unmasked survivor names or PII tokens appear in dataset responses."""
-    # Re-run sample analysis
-    api_client.post("/api/v1/analyze/sample?limit=25", headers=ANALYST_HEADERS)
+    # Re-run sample analysis via JWT
+    analyst_jwt = _jwt_headers("jwt_analyst_zero_pii", "analyst")
+    api_client.post("/api/v1/analyze/sample?limit=25", headers=analyst_jwt)
 
     viewer_resp = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
     assert viewer_resp.status_code == 200
@@ -239,15 +258,19 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
     import os
     import pandas as pd
 
+    analyst_jwt = _jwt_headers("jwt_analyst_draft_flow", "analyst")
+    admin_jwt = _jwt_headers("jwt_admin_draft_flow", "admin")
+    viewer_jwt = _jwt_headers("jwt_viewer_draft_flow", "viewer")
+
     # Ensure baseline sample is published
-    api_client.post("/api/v1/analyze/sample?limit=25", headers=ANALYST_HEADERS)
+    api_client.post("/api/v1/analyze/sample?limit=25", headers=analyst_jwt)
     sample_resp = api_client.get("/api/v1/datasets/active", headers=VIEWER_HEADERS)
     assert sample_resp.status_code == 200
     sample_data = sample_resp.json()
     published_cases = sample_data["analysis_result"]["summary_kpis"]["total_cases"]
     assert sample_data["dataset_id"] == "sample"
 
-    # 1. Admin uploads 5 CSVs (15 rows each)
+    # 1. Admin uploads 5 CSVs (15 rows each) via individual JWT
     files = {}
     for ag in ["police_fir", "hospital_mlc", "forensic_lab", "prosecutor", "court"]:
         fpath = os.path.join("data", f"{ag}.csv")
@@ -257,7 +280,7 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
         buf.seek(0)
         files[ag] = (f"{ag}.csv", buf, "text/csv")
 
-    up_resp = api_client.post("/api/v1/analyze/upload", files=files, headers=ADMIN_HEADERS)
+    up_resp = api_client.post("/api/v1/analyze/upload", files=files, headers=admin_jwt)
     assert up_resp.status_code == 200
     up_res = up_resp.json()
     uploaded_cases = up_res["summary_kpis"]["total_cases"]
@@ -315,16 +338,18 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
     assert "Forbidden" in v_draft.json()["detail"]
 
     # 4. Analyst gets 403 Forbidden trying to publish
-    an_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=ANALYST_HEADERS)
+    an_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=analyst_jwt)
     assert an_pub.status_code == 403
 
-    # Viewer gets 403 Forbidden trying to publish
-    v_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=VIEWER_HEADERS)
+    # Viewer gets 403 Forbidden trying to publish (both JWT and API key)
+    v_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=viewer_jwt)
     assert v_pub.status_code == 403
+    v_pub_key = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=VIEWER_HEADERS)
+    assert v_pub_key.status_code == 403
 
-    # 5. Admin publishes the dataset
+    # 5. Admin publishes the dataset via JWT
     try:
-        adm_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=ADMIN_HEADERS)
+        adm_pub = api_client.post(f"/api/v1/datasets/{draft_id}/publish", headers=admin_jwt)
         assert adm_pub.status_code == 200
         assert adm_pub.json()["status"] == "success"
         assert adm_pub.json()["is_published"] is True
@@ -345,4 +370,4 @@ def test_admin_upload_stays_draft_viewer_sees_published_and_denied_until_publish
         assert any(d["dataset_id"] == draft_id for d in v_list_after.json().get("datasets", []))
     finally:
         # Cleanup: unpublish the uploaded dataset to restore baseline state
-        api_client.post(f"/api/v1/datasets/{draft_id}/unpublish", headers=ADMIN_HEADERS)
+        api_client.post(f"/api/v1/datasets/{draft_id}/unpublish", headers=admin_jwt)
